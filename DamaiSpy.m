@@ -35,7 +35,7 @@
 #import <mach-o/dyld.h>
 #import <libkern/OSCacheControl.h>
 
-static NSString *const kVer = @"v8.0-hwbp";
+static NSString *const kVer = @"v8.1-dxstate";
 
 // ---------------- 日志 ----------------
 static NSLock *gLock;
@@ -1226,9 +1226,26 @@ static CGPoint dm_locInView(id self, SEL _cmd, UIView *v) {
     if (gFakeLocOn) return gFakeLoc;
     return o_locInView ? o_locInView(self, _cmd, v) : CGPointZero;
 }
+// ★ 正确设置手势状态：_state 是标量 NSInteger ivar，
+//   object_setIvar 只能写对象型 ivar（会写入 NSNumber 指针 → state 变垃圾值），
+//   必须用 KVC（按 ivar 类型编码转换）或直接按偏移写内存。
+static BOOL dmSetGestureState(UIGestureRecognizer *g, NSInteger st) {
+    if (!g) return NO;
+    // 优先 KVC：会自动按 ivar 的类型编码做正确转换
+    @try { [g setValue:@(st) forKey:@"state"]; } @catch (id e) {}
+    // 兜底：直接按 ivar 偏移写标量
+    Ivar iv = class_getInstanceVariable([UIGestureRecognizer class], "_state");
+    if (iv) {
+        ptrdiff_t off = ivar_getOffset(iv);
+        *(NSInteger *)((char *)g + off) = st;
+    }
+    NSInteger back = -999;
+    @try { back = [[g valueForKey:@"state"] integerValue]; } @catch (id e) {}
+    return back == st;
+}
+
 static void dmSwizzleLoc(BOOL on) {
-    static BOOL installed = NO;
-    if (!installed) {
+    static BOOL installed = NO;    if (!installed) {
         Method m = class_getInstanceMethod([UIGestureRecognizer class], @selector(locationInView:));
         if (m) {
             o_locInView = (void *)method_getImplementation(m);
@@ -1264,8 +1281,8 @@ static NSString *dmDXFire(NSString *needle) {
         [r appendFormat:@"tapGesture=%@\n", tap ? NSStringFromClass([tap class]) : @"nil"];
         dmSwizzleLoc(YES);
         // ★ 关键：把手势状态伪造成 ended(3)，否则 DinamicX handler 会提前返回
-        Ivar sIV = class_getInstanceVariable([UIGestureRecognizer class], "_state");
-        if (sIV) { object_setIvar(tap, sIV, @(3)); [r appendString:@"gesture._state → ended(3)\n"]; }
+        BOOL stOK = dmSetGestureState(tap, 3);
+        [r appendFormat:@"gesture.state → ended(3) ok=%d\n", (int)stOK];
         Ivar vIV = class_getInstanceVariable([UIGestureRecognizer class], "_view");
         if (vIV && root) { @try { object_setIvar(tap, vIV, root); } @catch (id e) {} }
         @try {
@@ -1351,8 +1368,7 @@ static NSString *dmDXFire(NSString *needle) {
         CGPoint c = [tv convertPoint:CGPointMake(CGRectGetMidX(tv.bounds), CGRectGetMidY(tv.bounds)) toView:root];
         gFakeLoc = CGPointMake(c.x + ox, c.y + oy);
         dmSwizzleLoc(YES);
-        Ivar sIV = class_getInstanceVariable([UIGestureRecognizer class], "_state");
-        if (sIV) object_setIvar(tap, sIV, @(state));
+        dmSetGestureState(tap, state);
         Ivar vIV = class_getInstanceVariable([UIGestureRecognizer class], "_view");
         if (vIV) @try { object_setIvar(tap, vIV, root); } @catch (id e) {}
         @try {
