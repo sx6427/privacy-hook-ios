@@ -30,11 +30,12 @@
 #import <arpa/inet.h>
 #import <poll.h>
 #import <mach/mach.h>
+#import <pthread.h>
 #import <mach/vm_map.h>
 #import <mach-o/dyld.h>
 #import <libkern/OSCacheControl.h>
 
-static NSString *const kVer = @"v7.0-min";
+static NSString *const kVer = @"v8.0-hwbp";
 
 // ---------------- 日志 ----------------
 static NSLock *gLock;
@@ -2189,6 +2190,242 @@ static uintptr_t dmMainImageBase(void) {
     return 0;
 }
 
+// ======================= v8.0 硬件断点观测（只读，不执行目标页） =======================
+// 背景：壳内 MD5 所在页运行时 prot=1(只读) max=3(RW)，无 VM_PROT_EXECUTE
+//   → 直接 call 壳内函数必 SIGBUS（md5oracle/dmShellMd5/dmPatchShellMd5 全死）
+//   → vm_protect 也无法加 X（max_protection 里没有 X）
+// 方案：ARM64 硬件断点（DBGWVR/DBGWCR），只改线程调试寄存器，不写代码页、不需目标页可执行。
+//   挂在 md5_oneshot 的 4 个调用点，命中后 dump x0(out) x1(in) x2(len)，再放行。
+// 目标调用点（离线定位）：0x1048c49a4 / 0x1048c4a78 / 0x104fd05cc / 0x104fd06a0
+//   md5_oneshot = 0x104d05d50，签名 (x0=out, x1=in, x2=len)
+
+#define DM_HW_MAX 6
+static mach_port_t gExcPort = MACH_PORT_NULL;
+static BOOL gHwOn = NO;
+static int  gHwCount = 0;
+static int  gHwHits = 0;
+static uint64_t gHwAddrs[DM_HW_MAX];
+static int  gHwN = 0;
+static NSMutableString *gHwLog = nil;
+static BOOL gHwKeep = NO;   // 命中后是否保留其余断点
+
+static void dmHwLog(NSString *s) {
+    if (!gHwLog) gHwLog = [NSMutableString new];
+    @try {
+        [gHwLog appendString:s];
+        [gHwLog appendString:@"\n"];
+        if (gHwLog.length > 600000) [gHwLog deleteCharactersInRange:NSMakeRange(0, 300000)];
+        [gHwLog writeToFile:dpath(@"dm_hw.log") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (id e) {}
+}
+
+static BOOL dmReadMem(uint64_t addr, void *buf, size_t len) {
+    if (!addr || !buf || !len) return NO;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr,
+                                         (vm_size_t)len, (vm_address_t)buf, &got);
+    return (kr == KERN_SUCCESS && got >= len);
+}
+
+// 读 C 字符串（最多 maxLen），做可打印化转义
+static NSString *dmReadCStr(uint64_t addr, size_t maxLen) {
+    if (!addr) return @"(null)";
+    NSMutableData *d = [NSMutableData data];
+    unsigned char b = 0;
+    for (size_t i = 0; i < maxLen; i++) {
+        if (!dmReadMem(addr + i, &b, 1)) break;
+        if (b == 0) break;
+        [d appendBytes:&b length:1];
+    }
+    if (!d.length) return @"(empty)";
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (s) return s;
+    // 非 UTF8 → hex 兜底
+    NSMutableString *h = [NSMutableString string];
+    const unsigned char *p = d.bytes;
+    for (NSUInteger i = 0; i < d.length && i < 256; i++) [h appendFormat:@"%02x", p[i]];
+    return [NSString stringWithFormat:@"(hex)%@", h];
+}
+
+static NSString *dmHexOf(uint64_t addr, size_t len) {
+    if (!addr || !len || len > 4096) return @"(skip)";
+    unsigned char *buf = (unsigned char *)malloc(len);
+    if (!buf) return @"(oom)";
+    BOOL ok = dmReadMem(addr, buf, len);
+    NSMutableString *h = [NSMutableString string];
+    if (ok) for (size_t i = 0; i < len; i++) [h appendFormat:@"%02x", buf[i]];
+    else [h appendString:@"(read fail)"];
+    free(buf);
+    return h;
+}
+
+// 给所有线程装硬件断点
+static int dmHwApplyAll(BOOL install) {
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t cnt = 0;
+    if (task_threads(mach_task_self(), &threads, &cnt) != KERN_SUCCESS) return -1;
+    int done = 0;
+    for (mach_msg_type_number_t i = 0; i < cnt; i++) {
+        arm_debug_state64_t ds;
+        mach_msg_type_number_t sc = ARM_DEBUG_STATE64_COUNT;
+        kern_return_t kr = thread_get_state(threads[i], ARM_DEBUG_STATE64,
+                                            (thread_state_t)&ds, &sc);
+        if (kr == KERN_SUCCESS) {
+            for (int k = 0; k < DM_HW_MAX; k++) {
+                ds.__wvr[k] = 0;
+                ds.__wcr[k] = 0;
+            }
+            if (install) {
+                for (int k = 0; k < gHwN && k < DM_HW_MAX; k++) {
+                    ds.__wvr[k] = gHwAddrs[k];
+                    // BCR: enable=1, BAS=0xF(4字节), HMC=0(用户态), PMC=0
+                    ds.__wcr[k] = (1ULL << 0) | (0xFULL << 5);
+                }
+            }
+            kr = thread_set_state(threads[i], ARM_DEBUG_STATE64,
+                                  (thread_state_t)&ds, ARM_DEBUG_STATE64_COUNT);
+            if (kr == KERN_SUCCESS) done++;
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, cnt * sizeof(thread_t));
+    return done;
+}
+
+static void dmHwInstall(void) { gHwCount = dmHwApplyAll(YES); }
+static void dmHwRemove(void)  { gHwCount = dmHwApplyAll(NO); gHwOn = NO; }
+
+// 异常处理线程：接 EXC_BREAKPOINT，dump 现场后放行
+static void *dmHwExcThread(void *arg) {
+    (void)arg;
+    while (1) {
+        struct {
+            mach_msg_header_t head;
+            char body[2048];
+        } msg;
+        memset(&msg, 0, sizeof(msg));
+        kern_return_t kr = mach_msg(&msg.head, MACH_RCV_MSG, 0, sizeof(msg),
+                                    gExcPort, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+        if (kr != KERN_SUCCESS) continue;
+        if (msg.head.msgh_id != 2401) continue;  // EXCEPTION_MSG_ID
+
+        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+        arm_thread_state64_t ts;
+        memset(&ts, 0, sizeof(ts));
+        thread_act_t thr = (thread_act_t)msg.head.msgh_remote_port;
+        if (thread_get_state(thr, ARM_THREAD_STATE64, (thread_state_t)&ts, &sc) == KERN_SUCCESS) {
+            uint64_t pc = ts.__pc;
+            uint64_t x0 = ts.__x[0], x1 = ts.__x[1], x2 = ts.__x[2];
+            int hitIdx = -1;
+            for (int k = 0; k < gHwN; k++) if (gHwAddrs[k] == pc) { hitIdx = k; break; }
+            gHwHits++;
+            @autoreleasepool {
+                NSMutableString *o = [NSMutableString string];
+                [o appendFormat:@"=== HIT#%d idx=%d pc=%#llx\n", gHwHits, hitIdx, pc];
+                [o appendFormat:@"x0(out)=%#llx x1(in)=%#llx x2(len)=%llu\n", x0, x1, x2];
+                // md5_oneshot(out, in, len)
+                if (x2 > 0 && x2 < 100000) {
+                    [o appendFormat:@"in_len=%llu\n", x2];
+                    [o appendFormat:@"in_str=%@\n", dmReadCStr(x1, (size_t)(x2 > 2000 ? 2000 : x2))];
+                    [o appendFormat:@"in_hex=%@\n", dmHexOf(x1, (size_t)(x2 > 512 ? 512 : x2))];
+                }
+                [o appendFormat:@"out_hex=%@\n", dmHexOf(x0, 16)];
+                // 栈回溯几个字，辅助判断调用来源
+                NSMutableString *st = [NSMutableString string];
+                uint64_t sp = ts.__sp;
+                for (int k = 0; k < 24; k++) {
+                    uint64_t v = 0;
+                    if (dmReadMem(sp + k * 8, &v, 8)) [st appendFormat:@"%#llx ", v];
+                }
+                [o appendFormat:@"stack=[%@]\n", st];
+                dmHwLog(o);
+                W(@"HWBP HIT#%d pc=%#llx len=%llu", gHwHits, pc, x2);
+            }
+            // 放行：pc 前进 4（跳过触发断点的 BL 指令）
+            ts.__pc = pc + 4;
+            // 断点重装策略：
+            //   gHwKeep=NO（默认）→ 命中后清掉本线程断点，避免高频重复进入导致日志爆炸/拖慢
+            //   gHwKeep=YES        → 保留断点，持续观测（适合单次下单流程抓全量）
+            arm_debug_state64_t ds;
+            mach_msg_type_number_t dc = ARM_DEBUG_STATE64_COUNT;
+            if (thread_get_state(thr, ARM_DEBUG_STATE64, (thread_state_t)&ds, &dc) == KERN_SUCCESS) {
+                if (gHwKeep) {
+                    // 只清掉刚命中的这一组，其余保留
+                    if (hitIdx >= 0 && hitIdx < DM_HW_MAX) { ds.__wvr[hitIdx] = 0; ds.__wcr[hitIdx] = 0; }
+                } else {
+                    for (int k = 0; k < DM_HW_MAX; k++) { ds.__wvr[k] = 0; ds.__wcr[k] = 0; }
+                }
+                thread_set_state(thr, ARM_DEBUG_STATE64, (thread_state_t)&ds, ARM_DEBUG_STATE64_COUNT);
+            }
+            thread_set_state(thr, ARM_THREAD_STATE64, (thread_state_t)&ts, ARM_THREAD_STATE64_COUNT);
+        }
+        // 回复 KERN_SUCCESS
+        struct {
+            mach_msg_header_t head;
+            NDR_record_t ndr;
+            kern_return_t ret;
+        } rep;
+        memset(&rep, 0, sizeof(rep));
+        rep.head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(msg.head.msgh_bits), 0);
+        rep.head.msgh_remote_port = msg.head.msgh_remote_port;
+        rep.head.msgh_local_port = MACH_PORT_NULL;
+        rep.head.msgh_size = sizeof(rep);
+        rep.head.msgh_id = 2402;
+        rep.ndr = NDR_record;
+        rep.ret = KERN_SUCCESS;
+        mach_msg(&rep.head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    }
+    return NULL;
+}
+
+static NSString *dmHwStart(NSArray *offs) {
+    if (gHwOn) return @"already on";
+    uintptr_t base = dmMainImageBase();
+    if (!base) return @"no DMPortal base";
+    gHwN = 0;
+    for (id o in offs) {
+        if (gHwN >= DM_HW_MAX) break;
+        uint64_t off = [o isKindOfClass:[NSString class]] ? strtoull([o UTF8String], NULL, 0)
+                                                          : (uint64_t)[o longLongValue];
+        gHwAddrs[gHwN++] = base + off;
+    }
+    if (!gHwN) return @"no addrs";
+
+    if (gExcPort == MACH_PORT_NULL) {
+        mach_port_t p = MACH_PORT_NULL;
+        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p) != KERN_SUCCESS)
+            return @"port alloc fail";
+        mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND);
+        gExcPort = p;
+        pthread_t th;
+        pthread_create(&th, NULL, dmHwExcThread, NULL);
+        pthread_detach(th);
+    }
+    // 接管 EXC_BREAKPOINT（只接硬件断点，避免影响 App 自己的处理）
+    exception_mask_t mask = EXC_MASK_BREAKPOINT;
+    kern_return_t kr = task_set_exception_ports(mach_task_self(), mask, gExcPort,
+                                               EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES,
+                                               ARM_THREAD_STATE64);
+    if (kr != KERN_SUCCESS) {
+        // 退一步：MACH_EXCEPTION 端口
+        kr = task_set_exception_ports(mach_task_self(), mask, gExcPort,
+                                      EXCEPTION_DEFAULT, ARM_THREAD_STATE64);
+        if (kr != KERN_SUCCESS) return [NSString stringWithFormat:@"set_exception_ports kr=%d", kr];
+    }
+    dmHwInstall();
+    gHwOn = YES;
+    gHwHits = 0;
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"hwbp ON threads=%d n=%d base=%#lx\n", gHwCount, gHwN, (unsigned long)base];
+    for (int k = 0; k < gHwN; k++) [s appendFormat:@"  [%d] %#llx (off %#llx)\n", k, gHwAddrs[k], gHwAddrs[k] - base];
+    return s;
+}
+
+static NSString *dmHwStatus(void) {
+    return [NSString stringWithFormat:@"hwbp on=%d threads=%d n=%d hits=%d log=%lu",
+            gHwOn, gHwCount, gHwN, gHwHits, (unsigned long)(gHwLog ? gHwLog.length : 0)];
+}
+
 static void dmShellMd5(const void *data, size_t len, unsigned char out[16]) {
     typedef void (*TFn)(uint32_t *, const void *, size_t);
     uintptr_t base = dmMainImageBase();
@@ -2601,24 +2838,45 @@ static void execCmd(NSDictionary *cmd) {
     } else if ([c isEqualToString:@"imgdiag"]) {
         writeOut(dmImageDiag());
     } else if ([c isEqualToString:@"md5oracle"]) {
+        // v8.0: 已废弃 —— 直接 call 壳内 MD5 必 SIGBUS（该页 prot=1 只读、无 VM_PROT_EXECUTE）
+        // 保留指令名但不再执行，只回报原因，避免误用导致 App 崩溃。
+        unsigned char mine[16] = {0};
+        dm_md5_ctx mc; dm_md5_init(&mc);
         NSString *txt = cmd[@"text"] ?: @"abc";
         NSData *in = [txt dataUsingEncoding:NSUTF8StringEncoding];
-        unsigned char shell[16] = {0}, mine[16] = {0};
-        dmShellMd5(in.bytes, in.length, shell);
-        dm_md5_ctx mc; dm_md5_init(&mc);
         dm_md5_update(&mc, in.bytes, in.length);
         dm_md5_final(mine, &mc);
-        NSMutableString *imgs = [NSMutableString string];
-        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-            const char *nm = _dyld_get_image_name(i);
-            if (nm && (strstr(nm, "DMPortal") || strstr(nm, "DamaiSpy") || strstr(nm, "Privacy")))
-                [imgs appendFormat:@"  img%d %s base=%p\n", i, nm, _dyld_get_image_header(i)];
+        writeOut([NSString stringWithFormat:
+            @"md5oracle 已停用（v8.0）：壳内 MD5 页运行时只读不可执行，直接调用必 SIGBUS。\n"
+            @"请改用 hwbp 硬件断点只读观测：{\"c\":\"hwbp_on\",\"offs\":[\"0x48c49a4\",...]}\n"
+            @"本地标准 md5(%@)=%@", clip(txt, 40), dmHexStr(mine, 16)]);
+    } else if ([c isEqualToString:@"hwbp_on"]) {
+        NSArray *offs = [cmd[@"offs"] isKindOfClass:[NSArray class]] ? cmd[@"offs"] : nil;
+        if (!offs) {
+            // 默认挂 md5_oneshot 的 4 个调用点（离线定位）
+            offs = @[@"0x48c49a4", @"0x48c4a78", @"0x4fd05cc", @"0x4fd06a0"];
         }
-        uintptr_t mb = dmMainImageBase();
-        writeOut([NSString stringWithFormat:@"%@base=%p target=%p\ninput=%@ len=%lu\nshell=%@\nstd =%@\n一致=%@",
-                  imgs, (void *)mb, (void *)(mb + 0x4d05b64),
-                  clip(txt, 60), (unsigned long)in.length, dmHexStr(shell, 16), dmHexStr(mine, 16),
-                  [dmHexStr(shell,16) isEqualToString:dmHexStr(mine,16)] ? @"YES" : @"NO"]);
+        gHwKeep = [cmd[@"keep"] boolValue];
+        writeOut(dmHwStart(offs));
+    } else if ([c isEqualToString:@"hwbp_off"]) {
+        dmHwRemove();
+        writeOut([NSString stringWithFormat:@"hwbp OFF hits=%d", gHwHits]);
+    } else if ([c isEqualToString:@"hwbp_stat"]) {
+        writeOut(dmHwStatus());
+    } else if ([c isEqualToString:@"hwbp_log"]) {
+        NSString *s = gHwLog ?: @"";
+        NSUInteger n = [cmd[@"n"] integerValue];
+        if (n > 0 && s.length > n) s = [s substringFromIndex:s.length - n];
+        if (s.length > 250000) s = [s substringFromIndex:s.length - 250000];
+        writeOut(s.length ? s : @"(no hits yet)");
+    } else if ([c isEqualToString:@"hwbp_clear"]) {
+        gHwLog = [NSMutableString new];
+        gHwHits = 0;
+        writeOut(@"hwbp log cleared");
+    } else if ([c isEqualToString:@"hwbp_rearm"]) {
+        // 命中后断点会被清掉（避免重复进入），需要重新装回
+        if (!gHwOn) { writeOut(@"hwbp 未启动，先 hwbp_on"); }
+        else { dmHwInstall(); writeOut([NSString stringWithFormat:@"rearm threads=%d", gHwCount]); }
     } else if ([c isEqualToString:@"dxgest"]) {
         writeOut(dmDXGest(cmd[@"txt"] ?: @"立即提交", [cmd[@"fire"] boolValue]));
     } else if ([c isEqualToString:@"h5confirm"] || [c isEqualToString:@"h5buy"]) {
