@@ -1237,7 +1237,7 @@ static BOOL dmSetGestureState(UIGestureRecognizer *g, NSInteger st) {
     Ivar iv = class_getInstanceVariable([UIGestureRecognizer class], "_state");
     if (iv) {
         ptrdiff_t off = ivar_getOffset(iv);
-        *(NSInteger *)((char *)g + off) = st;
+        *(NSInteger *)((char *)(__bridge void *)g + off) = st;
     }
     NSInteger back = -999;
     @try { back = [[g valueForKey:@"state"] integerValue]; } @catch (id e) {}
