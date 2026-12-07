@@ -35,7 +35,7 @@
 #import <mach-o/dyld.h>
 #import <libkern/OSCacheControl.h>
 
-static NSString *const kVer = @"v8.1-dxstate";
+static NSString *const kVer = @"v8.2-popup";
 
 // ---------------- 日志 ----------------
 static NSLock *gLock;
@@ -1222,6 +1222,7 @@ static NSString *dmDXGest(NSString *needle, BOOL fire) {
 static CGPoint gFakeLoc;
 static BOOL gFakeLocOn = NO;
 static CGPoint (*o_locInView)(id, SEL, UIView *);
+static UIView *dmFindInWindows(NSString *needle);   // v8.2 前向声明（定义在弹窗模块）
 static CGPoint dm_locInView(id self, SEL _cmd, UIView *v) {
     if (gFakeLocOn) return gFakeLoc;
     return o_locInView ? o_locInView(self, _cmd, v) : CGPointZero;
@@ -1262,7 +1263,8 @@ static NSString *dmDXFire(NSString *needle) {
     __block NSString *report = nil;
     dmRunOnMain(^{
         NSMutableString *r = [NSMutableString string];
-        UIView *tv = dmFindByText(needle);
+        // v8.2: 跨 window 找节点（弹窗可能在独立 window 里），兜底回退老路径
+        UIView *tv = dmFindInWindows(needle) ?: dmFindByText(needle);
         if (!tv) { report = @"未找到目标文本节点"; return; }
         UIView *root = tv.superview;
         Class dxc = NSClassFromString(@"DXRootView");
@@ -1298,6 +1300,293 @@ static NSString *dmDXFire(NSString *needle) {
     return report ?: @"(nil)";
 }
 
+
+// ---------------- 弹窗 / 模态层处理（v8.2）----------------
+// 抢热门票时点「立即提交」会弹中间弹窗（确认下单 / 观演人校验 / 风险提示），
+// 必须在几百毫秒内点掉，否则票就没了。
+// 现有 dmTopVC() 只沿 presentedViewController 链走，DinamicX 弹层和独立 window
+// 里的弹窗一个都抓不到 —— 这里做全 window 覆盖 + 高频守护线程。
+
+static BOOL gPopGuardOn = NO;
+static BOOL gPopThreadStarted = NO;
+static NSArray<NSString *> *gPopAllow = nil;   // 白名单关键词（只在这些里点）
+static NSArray<NSString *> *gPopDeny = nil;    // 黑名单关键词（命中就跳过）
+static NSMutableString *gPopLog = nil;
+static int gPopHits = 0;
+
+static void dmPopLog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!gPopLog) gPopLog = [NSMutableString new];
+    @synchronized (gPopLog) {
+        [gPopLog appendFormat:@"[%@] %@\n", [NSDate date], s];
+        if (gPopLog.length > 40000) [gPopLog deleteCharactersInRange:NSMakeRange(0, 20000)];
+    }
+    W(@"POP %@", s);
+    @try { [gPopLog writeToFile:dpath(@"dm_pop.log") atomically:YES encoding:NSUTF8StringEncoding error:nil]; } @catch (id e) {}
+}
+
+// 全部 window（iOS 13+ 走 windowScene，兜底用 .windows）
+static NSArray<UIWindow *> *dmAllWindows(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        for (UIWindow *w in [UIApplication sharedApplication].windows)
+            if (w && ![out containsObject:w]) [out addObject:w];
+    } @catch (id e) {}
+    @try {
+        Class wsc = NSClassFromString(@"UIWindowScene");
+        if (wsc) {
+            id scenes = [[UIApplication sharedApplication] valueForKey:@"connectedScenes"];
+            for (id sc in scenes) {
+                if (![sc isKindOfClass:wsc]) continue;
+                NSArray *ws = [sc valueForKey:@"windows"];
+                for (UIWindow *w in ws) if (w && ![out containsObject:w]) [out addObject:w];
+            }
+        }
+    } @catch (id e) {}
+    return out;
+}
+
+// 视图文字（补 accessibilityLabel —— WebView / 自绘按钮靠这个）
+static NSString *dmAnyText(UIView *v) {
+    NSString *t = viewText(v);
+    if (!t.length) { @try { t = v.accessibilityLabel; } @catch (id e) {} }
+    return t;
+}
+
+static BOOL dmVisible(UIView *v) {
+    for (UIView *c = v; c; c = c.superview)
+        if (c.hidden || c.alpha < 0.01) return NO;
+    return YES;
+}
+
+// UIAlertController 的 action handler 直调（最可靠）
+static BOOL dmFireAlertAction(UIAlertController *ac, NSString *needle, NSMutableString *r) {
+    for (UIAlertAction *a in ac.actions) {
+        NSString *t = a.title;
+        if (!t.length || [t rangeOfString:needle].location == NSNotFound) continue;
+        [r appendFormat:@"ALERT action=\"%@\" style=%ld\n", t, (long)a.style];
+        id h = nil;
+        Ivar iv = class_getInstanceVariable([UIAlertAction class], "_handler");
+        if (iv) { @try { h = object_getIvar(a, iv); } @catch (id e) {} }
+        if (h) {
+            @try { ((void (^)(id))h)(a); [r appendString:@"  handler 已调用\n"]; }
+            @catch (id e) { [r appendFormat:@"  handler EXC %@\n", e]; }
+        } else {
+            [r appendString:@"  无 _handler，仅 dismiss\n"];
+        }
+        @try { [ac dismissViewControllerAnimated:NO completion:nil]; } @catch (id e) {}
+        return YES;
+    }
+    return NO;
+}
+
+// 点一个视图：UIControl → DinamicX onTap: → 普通 tap gesture
+static BOOL dmTapView(UIView *tv, NSMutableString *r) {
+    // a) UIControl（含 UIButton）
+    for (UIView *cur = tv; cur; cur = cur.superview) {
+        if ([cur isKindOfClass:[UIControl class]]) {
+            [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [r appendFormat:@"UIControl %@ TouchUpInside\n", NSStringFromClass([cur class])];
+            return YES;
+        }
+    }
+    // b) DinamicX 弹层：DXRootView.eventDispatcher onTap:
+    Class dxc = NSClassFromString(@"DXRootView");
+    UIView *root = tv.superview;
+    while (root && dxc && ![root isKindOfClass:dxc]) root = root.superview;
+    if (root && dxc) {
+        id disp = nil;
+        @try { disp = [root performSelector:@selector(eventDispatcher)]; } @catch (id e) {}
+        UIGestureRecognizer *tap = nil;
+        for (UIGestureRecognizer *g in root.gestureRecognizers)
+            if ([g isKindOfClass:[UITapGestureRecognizer class]]) { tap = g; break; }
+        if (disp && tap && [disp respondsToSelector:@selector(onTap:)]) {
+            gFakeLoc = [tv convertPoint:CGPointMake(CGRectGetMidX(tv.bounds), CGRectGetMidY(tv.bounds)) toView:root];
+            dmSwizzleLoc(YES);
+            BOOL ok = dmSetGestureState(tap, 3);
+            Ivar vIV = class_getInstanceVariable([UIGestureRecognizer class], "_view");
+            if (vIV) @try { object_setIvar(tap, vIV, root); } @catch (id e) {}
+            @try { ((void (*)(id, SEL, id))objc_msgSend)(disp, @selector(onTap:), tap); }
+            @catch (id e) { [r appendFormat:@"  DX EXC %@\n", e]; }
+            usleep(150000);
+            dmSwizzleLoc(NO);
+            [r appendFormat:@"DX onTap: %@ stateOK=%d pt=(%.0f,%.0f)\n",
+             NSStringFromClass([disp class]), (int)ok, gFakeLoc.x, gFakeLoc.y];
+            return YES;
+        }
+    }
+    // c) 普通 tap gesture 的 target-action
+    for (UIView *cur = tv; cur; cur = cur.superview) {
+        for (UIGestureRecognizer *g in cur.gestureRecognizers) {
+            if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+            NSArray *targets = nil;
+            @try { targets = [g valueForKey:@"_targets"]; } @catch (id e) {}
+            for (id t in targets) {
+                id tgt = nil; NSString *act = nil;
+                @try { tgt = [t valueForKey:@"_target"]; act = [t valueForKey:@"_action"]; } @catch (id e) {}
+                SEL sel = act ? NSSelectorFromString(act) : NULL;
+                if (tgt && sel && [tgt respondsToSelector:sel]) {
+                    dmSetGestureState(g, 3);
+                    @try { ((void (*)(id, SEL, id))objc_msgSend)(tgt, sel, g); }
+                    @catch (id e) { [r appendFormat:@"  gesture EXC %@\n", e]; }
+                    [r appendFormat:@"gesture %@ -%@ on %@\n", NSStringFromClass([g class]), act,
+                     NSStringFromClass([cur class])];
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+// 在全部 window 里找文字节点（限定在弹窗白名单内）
+static UIView *dmFindInWindows(NSString *needle) {
+    for (UIWindow *w in dmAllWindows()) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+        while (stack.count) {
+            UIView *v = [stack lastObject]; [stack removeLastObject];
+            if (dmVisible(v)) {
+                NSString *t = dmAnyText(v);
+                if (t.length && [t rangeOfString:needle].location != NSNotFound) return v;
+            }
+            for (UIView *s in v.subviews) [stack addObject:s];
+        }
+    }
+    return nil;
+}
+
+// 弹窗里点一次（覆盖 UIAlertController / DinamicX / 普通控件）
+static BOOL dmPopFireOne(NSString *needle, NSMutableString *r) {
+    // 黑名单保护：绝不能点「取消 / 放弃 / 返回」
+    for (NSString *d in gPopDeny)
+        if (d.length && [needle rangeOfString:d].location != NSNotFound) {
+            [r appendFormat:@"跳过（命中黑名单 %@）\n", d];
+            return NO;
+        }
+    // 1) UIAlertController 优先
+    for (UIWindow *w in dmAllWindows()) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        UIViewController *vc = w.rootViewController;
+        int guard = 0;
+        while (vc && guard++ < 20) {
+            if ([vc isKindOfClass:[UIAlertController class]] &&
+                dmFireAlertAction((UIAlertController *)vc, needle, r)) return YES;
+            vc = vc.presentedViewController;
+        }
+    }
+    // 2) 视图层
+    UIView *tv = dmFindInWindows(needle);
+    if (!tv) return NO;
+    [r appendFormat:@"node=%@ frame=%@ txt=%@\n", NSStringFromClass([tv class]),
+     NSStringFromCGRect(tv.frame), clip(dmAnyText(tv), 40)];
+    return dmTapView(tv, r);
+}
+
+// 列出全部 window / presented 链 / 弹窗 action
+static NSString *dmPopScan(NSString *needle) {
+    __block NSString *rep = nil;
+    dmRunOnMain(^{
+        NSMutableString *r = [NSMutableString string];
+        NSArray<UIWindow *> *ws = dmAllWindows();
+        [r appendFormat:@"windows=%lu\n", (unsigned long)ws.count];
+        for (UIWindow *w in ws) {
+            [r appendFormat:@"-- window %@ level=%.1f hidden=%d alpha=%.2f frame=%@ rootVC=%@\n",
+             NSStringFromClass([w class]), w.windowLevel, (int)w.hidden, w.alpha,
+             NSStringFromCGRect(w.frame),
+             w.rootViewController ? NSStringFromClass([w.rootViewController class]) : @"nil"];
+            UIViewController *vc = w.rootViewController;
+            int depth = 0, guard = 0;
+            while (vc && guard++ < 20) {
+                BOOL isAlert = [vc isKindOfClass:[UIAlertController class]];
+                if (depth > 0 || isAlert)
+                    [r appendFormat:@"   presented[%d] %@%@\n", depth, NSStringFromClass([vc class]),
+                     isAlert ? @" ★ALERT" : @""];
+                if (isAlert) {
+                    UIAlertController *ac = (UIAlertController *)vc;
+                    [r appendFormat:@"     title=%@ msg=%@\n", ac.title, clip(ac.message, 120)];
+                    for (UIAlertAction *a in ac.actions)
+                        [r appendFormat:@"     action: \"%@\" style=%ld\n", a.title, (long)a.style];
+                }
+                vc = vc.presentedViewController; depth++;
+            }
+            int budget = 50;
+            dmWalkViews(w, 0, r, &budget, needle);
+        }
+        rep = [r copy];
+    });
+    return rep ?: @"(nil)";
+}
+
+// 弹窗闸门：只在确实存在模态层时才允许守护线程点火，
+// 否则白名单里的「确认」可能误点页面上的普通文字（如标题「确认购买」）。
+static BOOL dmPopPresent(NSMutableString *why) {
+    NSArray<UIWindow *> *ws = dmAllWindows();
+    int visibleWins = 0;
+    for (UIWindow *w in ws) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        visibleWins++;
+        if (w.windowLevel > UIWindowLevelNormal + 0.01) {
+            if (why) [why appendFormat:@"window level=%.1f %@\n", w.windowLevel, NSStringFromClass([w class])];
+            return YES;
+        }
+        UIViewController *vc = w.rootViewController;
+        int guard = 0;
+        while (vc && guard++ < 20) {
+            if ([vc isKindOfClass:[UIAlertController class]]) {
+                if (why) [why appendString:@"UIAlertController\n"];
+                return YES;
+            }
+            UIViewController *p = vc.presentedViewController;
+            if (p && ![p isKindOfClass:[UIAlertController class]]) {
+                if (why) [why appendFormat:@"presented %@\n", NSStringFromClass([p class])];
+                return YES;
+            }
+            vc = p;
+        }
+    }
+    if (visibleWins > 1) {
+        if (why) [why appendFormat:@"%d 个可见 window\n", visibleWins];
+        return YES;
+    }
+    return NO;
+}
+
+// 守护线程：高频扫弹窗，命中白名单立刻点
+static void *dmPopGuardThread(void *arg) {
+    (void)arg;
+    while (1) {
+        if (!gPopGuardOn) { usleep(200000); continue; }
+        @autoreleasepool {
+            __block NSString *hitKw = nil;
+            __block NSString *detail = nil;
+            dmRunOnMain(^{
+                NSMutableString *r = [NSMutableString string];
+                NSArray<NSString *> *allow = gPopAllow;
+                // 闸门：没有模态层就完全不碰
+                NSMutableString *why = [NSMutableString string];
+                if (!dmPopPresent(why)) { detail = nil; return; }
+                [r appendFormat:@"[gate] %@", why];
+                for (NSString *kw in allow) {
+                    if (!kw.length) continue;
+                    @try {
+                        if (dmPopFireOne(kw, r)) { hitKw = kw; break; }
+                    } @catch (id e) { [r appendFormat:@"EXC %@\n", e]; }
+                }
+                detail = [r copy];
+            });
+            if (hitKw) {
+                gPopHits++;
+                dmPopLog(@"HIT #%d kw=\"%@\" %@", gPopHits, hitKw,
+                         [detail stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
+            }
+        }
+        usleep(80000);   // 80ms
+    }
+    return NULL;
+}
 
 // ---------------- JavaScriptCore 引擎 + ObjC 桥（改逻辑不用重注入）----------------
 @protocol DMBridgeExport <JSExport>
@@ -2912,6 +3201,65 @@ static void execCmd(NSDictionary *cmd) {
         writeOut(dmH5Call(api, ver, dataJson));
     } else if ([c isEqualToString:@"dxev"]) {
         writeOut(dmDXEv(cmd[@"txt"] ?: @"立即提交"));
+    } else if ([c isEqualToString:@"popscan"]) {
+        // 列出全部 window / presented 链 / 弹窗 action
+        writeOut(dmPopScan(cmd[@"kw"]));
+    } else if ([c isEqualToString:@"popfire"]) {
+        // 手动点一次弹窗按钮：{"c":"popfire","txt":"确认"}
+        NSString *needle = cmd[@"txt"];
+        if (!needle.length) { writeOut(@"需要 txt 参数"); return; }
+        __block NSString *rep = nil;
+        dmRunOnMain(^{
+            NSMutableString *r = [NSMutableString string];
+            BOOL ok = NO;
+            @try { ok = dmPopFireOne(needle, r); } @catch (id e) { [r appendFormat:@"EXC %@\n", e]; }
+            [r insertString:[NSString stringWithFormat:@"fired=%d\n", (int)ok] atIndex:0];
+            rep = [r copy];
+        });
+        writeOut(rep ?: @"(nil)");
+    } else if ([c isEqualToString:@"popguard"]) {
+        // 弹窗守护：{"c":"popguard","on":1,"allow":["确认","确定"],"deny":["取消"]}
+        BOOL on = [cmd[@"on"] boolValue];
+        id allow = cmd[@"allow"];
+        id deny = cmd[@"deny"];
+        if ([allow isKindOfClass:[NSArray class]] && [allow count]) gPopAllow = allow;
+        if ([deny isKindOfClass:[NSArray class]]) gPopDeny = deny;
+        if (!gPopDeny) gPopDeny = @[@"取消", @"放弃", @"返回", @"稍后", @"再想想", @"不了"];
+        if (on && !gPopAllow.count) {
+            writeOut(@"popguard 需要 allow 白名单（防止误点）");
+            return;
+        }
+        gPopGuardOn = on;
+        if (on && !gPopThreadStarted) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, dmPopGuardThread, NULL) == 0) {
+                pthread_detach(th);
+                gPopThreadStarted = YES;
+            }
+        }
+        NSMutableString *o = [NSMutableString string];
+        [o appendFormat:@"popguard %@ thread=%d hits=%d\n", on ? @"ON" : @"OFF",
+         (int)gPopThreadStarted, gPopHits];
+        [o appendFormat:@"allow=%@\n", gPopAllow];
+        [o appendFormat:@"deny=%@\n", gPopDeny];
+        // 顺带报一下当前是否有模态层
+        __block NSString *why = nil;
+        dmRunOnMain(^{
+            NSMutableString *w = [NSMutableString string];
+            BOOL p = dmPopPresent(w);
+            why = [NSString stringWithFormat:@"modalPresent=%d %@", (int)p, w];
+        });
+        [o appendFormat:@"%@\n", why ?: @""];
+        writeOut(o);
+    } else if ([c isEqualToString:@"poplog"]) {
+        NSString *s = gPopLog ? [gPopLog copy] : @"";
+        if (!s.length) s = [NSString stringWithContentsOfFile:dpath(@"dm_pop.log") encoding:NSUTF8StringEncoding error:nil] ?: @"(空)";
+        writeOut([NSString stringWithFormat:@"hits=%d\n%@", gPopHits, s]);
+    } else if ([c isEqualToString:@"popclear"]) {
+        gPopLog = [NSMutableString new];
+        gPopHits = 0;
+        @try { [@"" writeToFile:dpath(@"dm_pop.log") atomically:YES encoding:NSUTF8StringEncoding error:nil]; } @catch (id e) {}
+        writeOut(@"pop log cleared");
     } else if ([c isEqualToString:@"instinfo"]) {
         NSMutableString *o = [NSMutableString string];
         id inst = mtopInstance(cmd[@"site"]);
