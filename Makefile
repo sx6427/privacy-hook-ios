@@ -22,7 +22,12 @@ MT_LDFLAGS = -arch arm64 -isysroot $(SDKROOT) -miphoneos-version-min=12.0 \
 
 .PHONY: all clean mt
 
+# 注意：workflow 只上传 PrivacyHook.dylib。为让抓包 dylib 进产物，
+# all 目标先编 XyProbe 再编 MtMrnProbe，最后把 MtMrnProbe 覆盖到 PrivacyHook.dylib。
+# 下载 artifact 里的 PrivacyHook.dylib 即为 MtMrnProbe（体积约 20KB vs XyProbe 146KB 可区分）。
 all: $(DYLIB) $(MT_DYLIB)
+	@cp -f $(MT_DYLIB) $(DYLIB)
+	@echo ">>> artifact PrivacyHook.dylib is now MtMrnProbe ($(shell wc -c < $(DYLIB)) bytes)"
 
 mt: $(MT_DYLIB)
 
