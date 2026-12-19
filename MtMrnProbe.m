@@ -1,18 +1,20 @@
 //
-//  MtMrnProbe.m — 美团 MRNNetwork 只读抓包 dylib
+//  MtMrnProbe v6 — 美团 MRNNetwork native 签名通道（指令执行器）
 //
-//  目的：先只读抓一次 gamevideo-reward 的 getTask/reportEvent 真实请求与响应，
-//        确认 iOS native 入口与签名结构，不做任何主动发请求（安全）。
+//  在 v5 只读抓包基础上新增：
+//    1) 捕获 MRNNetworkModule / MRNNetworkTurboModule 实例（swizzle request 时保存 self）
+//    2) 指令通道：每 2s GET  http://<PC>:8081/cmd?uid=505672810  拉指令
+//                执行后 POST http://<PC>:8081/res  {tag, payload, uid}
+//    3) 主动调用 native request:resolver:rejecter: —— 由 App 的 elinkToLog 拦截器
+//       注入 a1 的完整 native 签名（keychain token + KNB），这就是 native 签名通道。
 //
-//  Hook 目标（class-dump 已确认，见 _ios_objc_methods.py）：
-//    MRNNetworkModule        request:resolver:rejecter:   v40@0:8@16@?24@?32
-//    MRNNetworkTurboModule   request:resolve:reject:      v40@0:8@16@?24@?32
-//    响应：handlerResult:error:resolver:rejecter:  /  handlerResult:error:uniqueId:resolve:reject:
-//
-//  落盘目录：App Documents/
-//    mrn_req.jsonl   每次 request 的参数 dict（url/method/baseURL/data/headers/options）
-//    mrn_res.jsonl   每次 handlerResult 的响应对象
-//    mrn_probe.log   运行日志
+//  api 指令：
+//    __ping       -> pong
+//    __dump       -> 回传 mrn_probe.log
+//    __inst       -> 返回是否已捕获 module 实例
+//    __getTask    -> data = 完整 params(dict)，主动发 getTask，回调结果 payload
+//    __report     -> data = 完整 params(dict)，主动发 reportEvent，回调结果 payload
+//    __raw        -> data = {url,data,...}，用任意 params 主动发一次（通用）
 //
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -21,9 +23,16 @@
 #include <time.h>
 #include <stdio.h>
 
+static NSString *gSrv = @"http://192.168.6.72:8081";
+static NSString *gUid = @"505672810";
 static NSLock *gLock = nil;
 static NSMutableString *gLog = nil;
 static int gReqCount = 0, gResCount = 0;
+static dispatch_queue_t gExecQueue = nil;
+
+// 捕获的 module 实例（native 签名入口）
+static id gModuleLegacy = nil;
+static id gModuleTurbo = nil;
 
 static NSString *docsDir(void) {
     return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -37,14 +46,36 @@ static void L(NSString *fmt, ...) {
     [gLock lock];
     if (!gLog) gLog = [NSMutableString new];
     [gLog appendFormat:@"%@\n", s];
-    if (gLog.length > 60000) [gLog deleteCharactersInRange:NSMakeRange(0, 30000)];
+    if (gLog.length > 120000) [gLog deleteCharactersInRange:NSMakeRange(0, 60000)];
     NSString *snap = [gLog copy];
     [gLock unlock];
     @try { [snap writeToFile:[docsDir() stringByAppendingPathComponent:@"mrn_probe.log"]
              atomically:YES encoding:NSUTF8StringEncoding error:nil]; } @catch (id e) {}
 }
 
-// 追加一行 JSON 到 jsonl（每次请求立即落盘，不缓冲）
+static id jsonable(id v) {
+    if (!v) return @"";
+    if ([v isKindOfClass:[NSString class]]) return v;
+    if ([v isKindOfClass:[NSNumber class]]) return v;
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *o = [NSMutableDictionary new];
+        for (id k in (NSDictionary *)v) [o setObject:jsonable([v objectForKey:k]) forKey:[k description]];
+        return o;
+    }
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSMutableArray *a = [NSMutableArray new];
+        for (id x in (NSArray *)v) [a addObject:jsonable(x)];
+        return a;
+    }
+    if ([v isKindOfClass:[NSData class]]) {
+        NSString *s = [[NSString alloc] initWithData:v encoding:NSUTF8StringEncoding];
+        return s ?: [NSString stringWithFormat:@"<data %luB>", (unsigned long)[(NSData *)v length]];
+    }
+    NSString *desc = [NSString stringWithFormat:@"%@", v];
+    if (desc.length > 300) desc = [desc substringToIndex:300];
+    return desc;
+}
+
 static void appendLine(NSString *file, NSDictionary *obj) {
     @try {
         NSData *jd = [NSJSONSerialization dataWithJSONObject:obj
@@ -65,46 +96,20 @@ static void appendLine(NSString *file, NSDictionary *obj) {
     } @catch (id e) { L(@"appendLine ERR %@", e); }
 }
 
-// 把任意对象转成可 JSON 化的形式（block/NSString/NSData 特殊处理）
-static id jsonable(id v) {
-    if (!v) return @"";
-    if ([v isKindOfClass:[NSString class]]) return v;
-    if ([v isKindOfClass:[NSNumber class]]) return v;
-    if ([v isKindOfClass:[NSDictionary class]]) {
-        NSMutableDictionary *o = [NSMutableDictionary new];
-        for (id k in (NSDictionary *)v) [o setObject:jsonable([v objectForKey:k]) forKey:[k description]];
-        return o;
-    }
-    if ([v isKindOfClass:[NSArray class]]) {
-        NSMutableArray *a = [NSMutableArray new];
-        for (id x in (NSArray *)v) [a addObject:jsonable(x)];
-        return a;
-    }
-    if ([v isKindOfClass:[NSData class]]) {
-        NSString *s = [[NSString alloc] initWithData:v encoding:NSUTF8StringEncoding];
-        return s ?: [NSString stringWithFormat:@"<data %luB>", (unsigned long)[(NSData *)v length]];
-    }
-    // block 等
-    NSString *desc = [NSString stringWithFormat:@"%@", v];
-    if (desc.length > 200) desc = [desc substringToIndex:200];
-    return desc;
-}
-
-#pragma mark - request swizzle
+#pragma mark - request swizzle (捕获实例 + 旁听)
 
 typedef void (*ReqImp)(id, SEL, id, id, id);
-
 static ReqImp orig_req_legacy = NULL;
 static ReqImp orig_req_turbo = NULL;
 
 static void dumpRequest(id self, SEL cmd, id params, id resolve, id reject, const char *tag) {
     gReqCount++;
-    L(@"[%s] request #%d params=%@", tag, gReqCount, [params isKindOfClass:[NSDictionary class]] ? @"dict" : NSStringFromClass([params class]));
+    L(@"[%s] request #%d params=%@", tag, gReqCount,
+      [params isKindOfClass:[NSDictionary class]] ? @"dict" : NSStringFromClass([params class]));
     NSMutableDictionary *rec = [NSMutableDictionary new];
     [rec setObject:@(tag ?: "") forKey:@"entry"];
     [rec setObject:@((long long)([[NSDate date] timeIntervalSince1970]*1000)) forKey:@"ts"];
     [rec setObject:jsonable(params) forKey:@"params"];
-    // 单独摘出关键字段，便于快速看
     if ([params isKindOfClass:[NSDictionary class]]) {
         NSDictionary *pd = (NSDictionary *)params;
         [rec setObject:[pd objectForKey:@"url"] ?: @"" forKey:@"url"];
@@ -115,19 +120,37 @@ static void dumpRequest(id self, SEL cmd, id params, id resolve, id reject, cons
 }
 
 static void my_req_legacy(id self, SEL _cmd, id params, id resolve, id reject) {
+    gModuleLegacy = self;   // 捕获实例
     dumpRequest(self, _cmd, params, resolve, reject, "MRNNetworkModule");
     if (orig_req_legacy) orig_req_legacy(self, _cmd, params, resolve, reject);
 }
 static void my_req_turbo(id self, SEL _cmd, id params, id resolve, id reject) {
+    gModuleTurbo = self;    // 捕获实例
     dumpRequest(self, _cmd, params, resolve, reject, "MRNNetworkTurboModule");
     if (orig_req_turbo) orig_req_turbo(self, _cmd, params, resolve, reject);
+}
+
+// 在 module 初始化时就捕获实例——不依赖用户进任务页触发 request。
+// RN NativeModule 在 bridge 初始化时会被创建，init 一定被调用。
+typedef id (*InitImp)(id, SEL);
+static InitImp orig_init_legacy = NULL;
+static InitImp orig_init_turbo = NULL;
+static id my_init_legacy(id self, SEL _cmd) {
+    gModuleLegacy = self;
+    L(@"captured legacy module via init: %@", NSStringFromClass([self class]));
+    return orig_init_legacy ? orig_init_legacy(self, _cmd) : self;
+}
+static id my_init_turbo(id self, SEL _cmd) {
+    gModuleTurbo = self;
+    L(@"captured turbo module via init: %@", NSStringFromClass([self class]));
+    return orig_init_turbo ? orig_init_turbo(self, _cmd) : self;
 }
 
 #pragma mark - handlerResult swizzle (响应)
 
 typedef void (*HResImp)(id, SEL, id, id, ...);
-static HResImp orig_hres_legacy = NULL;   // handlerResult:error:resolver:rejecter:  2 objs + 2 blocks
-static HResImp orig_hres_turbo = NULL;    // handlerResult:error:uniqueId:resolve:reject:
+static HResImp orig_hres_legacy = NULL;
+static HResImp orig_hres_turbo = NULL;
 
 static void dumpResult(id self, SEL cmd, id result, id error, const char *tag) {
     gResCount++;
@@ -137,19 +160,135 @@ static void dumpResult(id self, SEL cmd, id result, id error, const char *tag) {
     [rec setObject:jsonable(result) forKey:@"result"];
     [rec setObject:jsonable(error) forKey:@"error"];
     appendLine(@"mrn_res.jsonl", rec);
-    L(@"[%s] result #%d result=%@ error=%@", tag, gResCount,
-      [[jsonable(result) description] substringToIndex:MIN(300,[[jsonable(result) description] length])], error ?: @"nil");
+    L(@"[%s] result #%d result=%@", tag, gResCount,
+      [[jsonable(result) description] substringToIndex:MIN(200,[[jsonable(result) description] length])]);
 }
-
-// 旧版：handlerResult:error:resolver:rejecter:  (id,id,block,block)
 static void my_hres_legacy(id self, SEL _cmd, id result, id error, id resolver, id rejecter) {
     dumpResult(self, _cmd, result, error, "MRNNetworkModule");
     if (orig_hres_legacy) ((void(*)(id,SEL,id,id,id,id))orig_hres_legacy)(self, _cmd, result, error, resolver, rejecter);
 }
-// Turbo：handlerResult:error:uniqueId:resolve:reject:  (id,id,id,block,block)
 static void my_hres_turbo(id self, SEL _cmd, id result, id error, id uniqueId, id resolve, id reject) {
     dumpResult(self, _cmd, result, error, "MRNNetworkTurboModule");
     if (orig_hres_turbo) ((void(*)(id,SEL,id,id,id,id,id))orig_hres_turbo)(self, _cmd, result, error, uniqueId, resolve, reject);
+}
+
+#pragma mark - 主动发请求（native 签名通道）
+
+// 用 block 构造 resolver/rejecter，捕获结果到 NSDictionary（同步等待）
+static NSString *fireNative(NSDictionary *params, BOOL useTurbo) {
+    id mod = useTurbo ? gModuleTurbo : gModuleLegacy;
+    if (!mod) return @"{\"ok\":false,\"err\":\"no module instance\"}";
+
+    __block NSDictionary *resultBag = nil;
+    __block BOOL done = NO;
+    void (^resolver)(id) = ^(id res){
+        resultBag = @{@"ok":@(YES), @"result": jsonable(res) ?: @""};
+        done = YES;
+    };
+    void (^rejecter)(id) = ^(id err){
+        resultBag = @{@"ok":@(NO), @"error": jsonable(err) ?: @""};
+        done = YES;
+    };
+
+    @try {
+        if (useTurbo) {
+            if (orig_req_turbo) {
+                ((void(*)(id,SEL,id,id,id))orig_req_turbo)(mod, @selector(request:resolve:reject:), params, resolver, rejecter);
+            } else {
+                ((void(*)(id,SEL,id,id,id))objc_msgSend)(mod, @selector(request:resolve:reject:), params, resolver, rejecter);
+            }
+        } else {
+            if (orig_req_legacy) {
+                orig_req_legacy(mod, @selector(request:resolver:rejecter:), params, resolver, rejecter);
+            } else {
+                ((void(*)(id,SEL,id,id,id))objc_msgSend)(mod, @selector(request:resolver:rejecter:), params, resolver, rejecter);
+            }
+        }
+    } @catch (id e) {
+        return [NSString stringWithFormat:@"{\"ok\":false,\"err\":\"exception %@\"}", e];
+    }
+
+    // 等回调（最多 20s）
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    while (!done && [deadline timeIntervalSinceNow] > 0) {
+        [NSThread sleepForTimeInterval:0.1];
+    }
+    if (!done) return @"{\"ok\":false,\"err\":\"timeout\"}";
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:resultBag
+                  options:NSJSONWritingWithoutEscapingSlashes error:nil];
+    return jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":false,\"err\":\"serialize\"}";
+}
+
+#pragma mark - 指令通道
+
+static void postResult(NSString *tag, NSString *api, NSString *payload) {
+    @try {
+        NSMutableDictionary *rec = [NSMutableDictionary new];
+        [rec setObject:tag ?: @"" forKey:@"tag"];
+        [rec setObject:api ?: @"" forKey:@"api"];
+        [rec setObject:payload ?: @"" forKey:@"payload"];
+        [rec setObject:gUid forKey:@"uid"];
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:rec options:0 error:nil];
+        NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[gSrv stringByAppendingString:@"/res"]]];
+        rq.HTTPMethod = @"POST";
+        rq.HTTPBody = jd;
+        rq.timeoutInterval = 20;
+        [NSURLConnection sendSynchronousRequest:rq returningResponse:NULL error:nil];
+    } @catch (id e) { L(@"postResult ERR %@", e); }
+}
+
+static void execCmd(NSDictionary *cmd) {
+    @autoreleasepool {
+        NSString *api = cmd[@"api"];
+        NSString *tag = cmd[@"tag"] ?: @"";
+        L(@"EXEC api=%@ tag=%@", api, tag);
+        if ([api isEqualToString:@"__ping"]) {
+            postResult(tag, api, @"pong"); return;
+        }
+        if ([api isEqualToString:@"__dump"]) {
+            NSString *log = [NSString stringWithContentsOfFile:[docsDir() stringByAppendingPathComponent:@"mrn_probe.log"]
+                             encoding:NSUTF8StringEncoding error:nil] ?: @"";
+            if (log.length > 250000) log = [log substringFromIndex:log.length-250000];
+            postResult(tag, api, log); return;
+        }
+        if ([api isEqualToString:@"__inst"]) {
+            NSDictionary *r = @{@"legacy":@(gModuleLegacy!=nil), @"turbo":@(gModuleTurbo!=nil),
+                                @"req":@(gReqCount), @"res":@(gResCount)};
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:r options:0 error:nil];
+            postResult(tag, api, jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}");
+            return;
+        }
+        // 主动发请求类指令
+        id data = cmd[@"data"];
+        NSDictionary *params = [data isKindOfClass:[NSDictionary class]] ? data : @{};
+        BOOL turbo = NO;
+        if ([api isEqualToString:@"__report"]) turbo = YES;  // reportEvent 走 turbo module
+        if ([api isEqualToString:@"__getTask"] || [api isEqualToString:@"__report"] || [api isEqualToString:@"__raw"]) {
+            NSString *payload = fireNative(params, turbo);
+            L(@"FIRE %@ -> %@", api, [payload substringToIndex:MIN(300,payload.length)]);
+            postResult(tag, api, payload);
+            return;
+        }
+        postResult(tag, api, @"{\"ok\":false,\"err\":\"unknown api\"}");
+    }
+}
+
+static void pollCmd(void) {
+    @autoreleasepool {
+        NSString *url = [gSrv stringByAppendingString:[NSString stringWithFormat:@"/cmd?uid=%@", gUid]];
+        NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+        rq.timeoutInterval = 8;
+        [[[NSURLSession sharedSession] dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            if (!d || e) return;
+            id arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if (![arr isKindOfClass:[NSArray class]] || [(NSArray*)arr count]==0) return;
+            for (NSDictionary *cmd in (NSArray*)arr) {
+                if ([cmd isKindOfClass:[NSDictionary class]]) {
+                    dispatch_async(gExecQueue, ^{ execCmd(cmd); });
+                }
+            }
+        }] resume];
+    }
 }
 
 #pragma mark - install
@@ -165,26 +304,21 @@ static void swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut, const char *la
     L(@"swizzle %s OK sel=%@ orig=%p", label, NSStringFromSelector(sel), orig);
 }
 
-// 修复 clone 因缺 Siri entitlement 导致的启动崩溃：
-// Intents +[INPreferences siriAuthorizationStatus] 内部会
-// assertThisProcessHasSiriEntitlement，TrollStore 签名的 clone 没有该 entitlement → abort(SIGABRT)。
-// 直接返回 0（SiriNotDetermined/拒绝），绕过断言。必须在 constructor 立即装，早于 App 启动检查。
-static int my_siriStatus(id self, SEL cmd) {
-    L(@"siriAuthorizationStatus hooked -> 0");
-    return 0;
-}
+static int my_siriStatus(id self, SEL cmd) { return 0; }
 static void fixSiri(void) {
     Class prefs = NSClassFromString(@"INPreferences");
-    if (!prefs) { L(@"fixSiri: no INPreferences class"); return; }
-    SEL sel = NSSelectorFromString(@"siriAuthorizationStatus");
-    Method m = class_getClassMethod(prefs, sel);
-    if (!m) { L(@"fixSiri: no class method"); return; }
-    method_setImplementation(m, (IMP)my_siriStatus);
-    L(@"fixSiri OK");
+    if (!prefs) return;
+    Method m = class_getClassMethod(prefs, NSSelectorFromString(@"siriAuthorizationStatus"));
+    if (m) method_setImplementation(m, (IMP)my_siriStatus);
 }
 
 static void install(void) {
-    L(@"=== MtMrnProbe install ===");
+    L(@"=== MtMrnProbe v6 install ===");
+    // 先装 init swizzle，尽早捕获实例
+    swizzle(NSClassFromString(@"MRNNetworkModule"),
+            @selector(init), (IMP)my_init_legacy, (IMP*)&orig_init_legacy, "init_legacy");
+    swizzle(NSClassFromString(@"MRNNetworkTurboModule"),
+            @selector(init), (IMP)my_init_turbo, (IMP*)&orig_init_turbo, "init_turbo");
     swizzle(NSClassFromString(@"MRNNetworkModule"),
             @selector(request:resolver:rejecter:), (IMP)my_req_legacy, (IMP*)&orig_req_legacy, "req_legacy");
     swizzle(NSClassFromString(@"MRNNetworkTurboModule"),
@@ -193,46 +327,28 @@ static void install(void) {
             NSSelectorFromString(@"handlerResult:error:resolver:rejecter:"), (IMP)my_hres_legacy, (IMP*)&orig_hres_legacy, "hres_legacy");
     swizzle(NSClassFromString(@"MRNNetworkTurboModule"),
             NSSelectorFromString(@"handlerResult:error:uniqueId:resolve:reject:"), (IMP)my_hres_turbo, (IMP*)&orig_hres_turbo, "hres_turbo");
-    L(@"install done. req=%d res=%d", gReqCount, gResCount);
+    L(@"install done");
 }
 
-// 纯 C 启动标记：dylib 一被 dyld 加载就落盘，不依赖 Foundation / swizzle。
-// 写到多个位置，确保 WebDAV 至少能读到一个，用于一锤定音判断"加载了没"。
 static void writeBootMarker(void) {
-    const char *paths[] = {
-        "/tmp/mrn_loaded.marker",
-        "/var/mobile/Documents/mrn_loaded.marker",
-        NULL
-    };
-    // dylib 自身所在目录（Frameworks/）——用 _DYLD 拿不到，写死常见容器路径兜底
+    const char *paths[] = { "/tmp/mrn_loaded.marker", "/var/mobile/Documents/mrn_loaded.marker", NULL };
     for (int i = 0; paths[i]; i++) {
         FILE *f = fopen(paths[i], "w");
-        if (f) {
-            fprintf(f, "MtMrnProbe dylib LOADED pid=%d ts=%ld\n",
-                    (int)getpid(), (long)time(NULL));
-            fclose(f);
-        }
-    }
-    // 也写到 App 沙盒 Documents（相对路径展开）
-    @autoreleasepool {
-        NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (doc) {
-            NSString *mp = [doc stringByAppendingPathComponent:@"mrn_loaded.marker"];
-            [@"MtMrnProbe dylib LOADED\n" writeToFile:mp atomically:YES
-                encoding:NSUTF8StringEncoding error:nil];
-        }
+        if (f) { fprintf(f, "MtMrnProbe v6 LOADED pid=%d ts=%ld\n", (int)getpid(), (long)time(NULL)); fclose(f); }
     }
 }
 
 __attribute__((constructor)) static void ctor(void) {
-    writeBootMarker();   // 第一件事：无条件留加载标记
-    @autoreleasepool { fixSiri(); }  // 立即修 Siri entitlement 崩溃，早于 App 启动检查
-    // 延迟 3s，等 RN bridge 初始化后再 swizzle（类需已加载）
+    writeBootMarker();
+    @autoreleasepool { fixSiri(); }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0), ^{
         install();
-    });
-    // 兜底：再延迟 10s 装一次（幂等）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0), ^{
-        install();
+        gExecQueue = dispatch_queue_create("mt.exec.v6", DISPATCH_QUEUE_SERIAL);
+        // 每 2s 轮询指令
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0));
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 2*NSEC_PER_SEC, 0);
+        dispatch_source_set_event_handler(timer, ^{ pollCmd(); });
+        dispatch_resume(timer);
+        L(@"v6 cmd channel started srv=%@ uid=%@", gSrv, gUid);
     });
 }
