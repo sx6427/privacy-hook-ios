@@ -17,7 +17,7 @@ MT_DYLIB = MtMrnProbe.dylib
 MT_SRC   = MtMrnProbe.m
 MT_LDFLAGS = -arch arm64 -isysroot $(SDKROOT) -miphoneos-version-min=12.0 \
           -dynamiclib -framework Foundation -framework Security \
-          -install_name @executable_path/MtMrnProbe.dylib \
+          -install_name @rpath/MtMrnProbe.dylib \
           -Xlinker -no_fixup_chains
 
 .PHONY: all clean mt
