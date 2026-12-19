@@ -1,5 +1,5 @@
 //
-//  MtMrnProbe v6 — 美团 MRNNetwork native 签名通道（指令执行器）
+//  MtMrnProbe v7 — 美团 MRNNetwork native 签名通道（指令执行器）
 //
 //  在 v5 只读抓包基础上新增：
 //    1) 捕获 MRNNetworkModule / MRNNetworkTurboModule 实例（swizzle request 时保存 self）
@@ -300,8 +300,24 @@ static void swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut, const char *la
     IMP orig = method_getImplementation(m);
     if (orig == newImp) { L(@"swizzle %s: already", label); return; }
     *origOut = (IMP)orig;
-    method_setImplementation(m, newImp);
-    L(@"swizzle %s OK sel=%@ orig=%p", label, NSStringFromSelector(sel), orig);
+    // v7 fix: 只有类自己实现的方法才 method_setImplementation；
+    // 继承来的方法(如 MRNNetworkModule 未重写 -init)必须 class_addMethod 加本类覆盖，
+    // 否则会改到 NSObject 的 -init 全局生效 -> 任何对象 init 都进 hook -> 无限递归崩。
+    unsigned int cnt = 0;
+    Method *list = class_copyMethodList(cls, &cnt);
+    BOOL own = NO;
+    for (unsigned int i = 0; i < cnt; i++) {
+        if (sel_isEqual(method_getName(list[i]), sel)) { own = YES; break; }
+    }
+    if (list) free(list);
+    if (own) {
+        method_setImplementation(m, newImp);
+        L(@"swizzle %s OK (own) sel=%@ orig=%p", label, NSStringFromSelector(sel), orig);
+    } else {
+        BOOL added = class_addMethod(cls, sel, newImp, method_getTypeEncoding(m));
+        L(@"swizzle %s %s (inherited) sel=%@ orig=%p", label, added ? "ADDED" : "ADD-FAILED",
+          NSStringFromSelector(sel), orig);
+    }
 }
 
 static int my_siriStatus(id self, SEL cmd) { return 0; }
