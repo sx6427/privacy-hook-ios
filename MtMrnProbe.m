@@ -165,6 +165,24 @@ static void swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut, const char *la
     L(@"swizzle %s OK sel=%@ orig=%p", label, NSStringFromSelector(sel), orig);
 }
 
+// 修复 clone 因缺 Siri entitlement 导致的启动崩溃：
+// Intents +[INPreferences siriAuthorizationStatus] 内部会
+// assertThisProcessHasSiriEntitlement，TrollStore 签名的 clone 没有该 entitlement → abort(SIGABRT)。
+// 直接返回 0（SiriNotDetermined/拒绝），绕过断言。必须在 constructor 立即装，早于 App 启动检查。
+static int my_siriStatus(id self, SEL cmd) {
+    L(@"siriAuthorizationStatus hooked -> 0");
+    return 0;
+}
+static void fixSiri(void) {
+    Class prefs = NSClassFromString(@"INPreferences");
+    if (!prefs) { L(@"fixSiri: no INPreferences class"); return; }
+    SEL sel = NSSelectorFromString(@"siriAuthorizationStatus");
+    Method m = class_getClassMethod(prefs, sel);
+    if (!m) { L(@"fixSiri: no class method"); return; }
+    method_setImplementation(m, (IMP)my_siriStatus);
+    L(@"fixSiri OK");
+}
+
 static void install(void) {
     L(@"=== MtMrnProbe install ===");
     swizzle(NSClassFromString(@"MRNNetworkModule"),
@@ -208,6 +226,7 @@ static void writeBootMarker(void) {
 
 __attribute__((constructor)) static void ctor(void) {
     writeBootMarker();   // 第一件事：无条件留加载标记
+    @autoreleasepool { fixSiri(); }  // 立即修 Siri entitlement 崩溃，早于 App 启动检查
     // 延迟 3s，等 RN bridge 初始化后再 swizzle（类需已加载）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0), ^{
         install();
