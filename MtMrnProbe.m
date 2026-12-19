@@ -29,6 +29,7 @@ static NSLock *gLock = nil;
 static NSMutableString *gLog = nil;
 static int gReqCount = 0, gResCount = 0;
 static dispatch_queue_t gExecQueue = nil;
+static dispatch_source_t gCmdTimer = nil;  // v8: 必须静态持有，否则 -fobjc-arc 下局部变量出作用域被释放，timer 再也不触发
 
 // 捕获的 module 实例（native 签名入口）
 static id gModuleLegacy = nil;
@@ -279,6 +280,10 @@ static void pollCmd(void) {
         NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
         rq.timeoutInterval = 8;
         [[[NSURLSession sharedSession] dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            static BOOL loggedErr = NO, loggedOK = NO;
+            if (e) { if (!loggedErr) { loggedErr = YES; L(@"poll ERR %@", e.localizedDescription); } return; }
+            if (!d) return;
+            if (!loggedOK) { loggedOK = YES; L(@"poll OK %ldB", (long)d.length); }
             if (!d || e) return;
             id arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
             if (![arr isKindOfClass:[NSArray class]] || [(NSArray*)arr count]==0) return;
@@ -329,7 +334,7 @@ static void fixSiri(void) {
 }
 
 static void install(void) {
-    L(@"=== MtMrnProbe v6 install ===");
+    L(@"=== MtMrnProbe v8 install ===");
     // 先装 init swizzle，尽早捕获实例
     swizzle(NSClassFromString(@"MRNNetworkModule"),
             @selector(init), (IMP)my_init_legacy, (IMP*)&orig_init_legacy, "init_legacy");
@@ -350,7 +355,7 @@ static void writeBootMarker(void) {
     const char *paths[] = { "/tmp/mrn_loaded.marker", "/var/mobile/Documents/mrn_loaded.marker", NULL };
     for (int i = 0; paths[i]; i++) {
         FILE *f = fopen(paths[i], "w");
-        if (f) { fprintf(f, "MtMrnProbe v6 LOADED pid=%d ts=%ld\n", (int)getpid(), (long)time(NULL)); fclose(f); }
+        if (f) { fprintf(f, "MtMrnProbe v8 LOADED pid=%d ts=%ld\n", (int)getpid(), (long)time(NULL)); fclose(f); }
     }
 }
 
@@ -361,10 +366,10 @@ __attribute__((constructor)) static void ctor(void) {
         install();
         gExecQueue = dispatch_queue_create("mt.exec.v6", DISPATCH_QUEUE_SERIAL);
         // 每 2s 轮询指令
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0));
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 2*NSEC_PER_SEC, 0);
-        dispatch_source_set_event_handler(timer, ^{ pollCmd(); });
-        dispatch_resume(timer);
+        gCmdTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0));
+        dispatch_source_set_timer(gCmdTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 2*NSEC_PER_SEC, 0);
+        dispatch_source_set_event_handler(gCmdTimer, ^{ pollCmd(); });
+        dispatch_resume(gCmdTimer);
         L(@"v6 cmd channel started srv=%@ uid=%@", gSrv, gUid);
     });
 }
