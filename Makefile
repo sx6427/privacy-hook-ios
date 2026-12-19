@@ -12,8 +12,19 @@ LDFLAGS = -arch arm64 -isysroot $(SDKROOT) -miphoneos-version-min=12.0 \
 DYLIB = PrivacyHook.dylib
 SRC   = XyProbe.m
 
-.PHONY: all clean
-all: $(DYLIB)
+# 美团 MRNNetwork 只读抓包 probe（独立产物，不覆盖 XyProbe）
+MT_DYLIB = MtMrnProbe.dylib
+MT_SRC   = MtMrnProbe.m
+MT_LDFLAGS = -arch arm64 -isysroot $(SDKROOT) -miphoneos-version-min=12.0 \
+          -dynamiclib -framework Foundation -framework Security \
+          -install_name @executable_path/MtMrnProbe.dylib \
+          -Xlinker -no_fixup_chains
+
+.PHONY: all clean mt
+
+all: $(DYLIB) $(MT_DYLIB)
+
+mt: $(MT_DYLIB)
 
 $(DYLIB): $(SRC)
 	clang $(CFLAGS) $(LDFLAGS) -o $@ $^
@@ -21,5 +32,10 @@ $(DYLIB): $(SRC)
 	@otool -l $@ | grep -A4 LC_BUILD_VERSION || true
 	@otool -l $@ | grep minos || true
 
+$(MT_DYLIB): $(MT_SRC)
+	clang $(CFLAGS) $(MT_LDFLAGS) -o $@ $^
+	@file $@
+	@otool -L $@ | head -20
+
 clean:
-	rm -f $(DYLIB)
+	rm -f $(DYLIB) $(MT_DYLIB)
