@@ -17,6 +17,9 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <unistd.h>
+#include <time.h>
+#include <stdio.h>
 
 static NSLock *gLock = nil;
 static NSMutableString *gLog = nil;
@@ -175,7 +178,36 @@ static void install(void) {
     L(@"install done. req=%d res=%d", gReqCount, gResCount);
 }
 
+// 纯 C 启动标记：dylib 一被 dyld 加载就落盘，不依赖 Foundation / swizzle。
+// 写到多个位置，确保 WebDAV 至少能读到一个，用于一锤定音判断"加载了没"。
+static void writeBootMarker(void) {
+    const char *paths[] = {
+        "/tmp/mrn_loaded.marker",
+        "/var/mobile/Documents/mrn_loaded.marker",
+        NULL
+    };
+    // dylib 自身所在目录（Frameworks/）——用 _DYLD 拿不到，写死常见容器路径兜底
+    for (int i = 0; paths[i]; i++) {
+        FILE *f = fopen(paths[i], "w");
+        if (f) {
+            fprintf(f, "MtMrnProbe dylib LOADED pid=%d ts=%ld\n",
+                    (int)getpid(), (long)time(NULL));
+            fclose(f);
+        }
+    }
+    // 也写到 App 沙盒 Documents（相对路径展开）
+    @autoreleasepool {
+        NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (doc) {
+            NSString *mp = [doc stringByAppendingPathComponent:@"mrn_loaded.marker"];
+            [@"MtMrnProbe dylib LOADED\n" writeToFile:mp atomically:YES
+                encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
+}
+
 __attribute__((constructor)) static void ctor(void) {
+    writeBootMarker();   // 第一件事：无条件留加载标记
     // 延迟 3s，等 RN bridge 初始化后再 swizzle（类需已加载）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0), ^{
         install();
