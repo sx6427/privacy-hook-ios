@@ -81,6 +81,23 @@ static id jsonable(id v) {
     return desc;
 }
 
+// v9.2: 直接写字符串行，避免内部再调 NSJSONSerialization 造成 hook 递归
+static void appendRawLine(NSString *file, NSString *line) {
+    @try {
+        NSString *p = [docsDir() stringByAppendingPathComponent:file];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:p]) {
+            [[line stringByAppendingString:@"\n"] writeToFile:p atomically:YES
+                encoding:NSUTF8StringEncoding error:nil];
+        } else {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+            [fh seekToEndOfFile];
+            [fh writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    } @catch (id e) {}
+}
+
 static void appendLine(NSString *file, NSDictionary *obj) {
     @try {
         NSData *jd = [NSJSONSerialization dataWithJSONObject:obj
@@ -99,6 +116,58 @@ static void appendLine(NSString *file, NSDictionary *obj) {
             [fh closeFile];
         }
     } @catch (id e) { L(@"appendLine ERR %@", e); }
+}
+
+#pragma mark - v9.2: NSJSONSerialization 明文事件旁听
+
+static NSData *(*orig_json_data)(id, SEL, id, NSJSONWritingOptions, NSError **) = NULL;
+static int gJsonCount = 0;
+static BOOL gJsonCapWarned = NO;
+static BOOL gInJsonHook = NO;
+
+static NSData *my_json_data(id self, SEL _cmd, id obj, NSJSONWritingOptions opt, NSError **err) {
+    NSData *out = orig_json_data ? orig_json_data(self, _cmd, obj, opt, err) : nil;
+    if (!out || gInJsonHook || gJsonCapWarned) return out;
+    @try {
+        NSString *desc = [NSString stringWithFormat:@"%@", obj];
+        BOOL hit = ([desc rangeOfString:@"event_name"].location != NSNotFound) ||
+                   ([desc rangeOfString:@"val_bid"].location != NSNotFound) ||
+                   ([desc rangeOfString:@"val_cid"].location != NSNotFound) ||
+                   ([desc rangeOfString:@"val_lab"].location != NSNotFound) ||
+                   ([desc rangeOfString:@"lx_dict"].location != NSNotFound) ||
+                   ([desc rangeOfString:@"SAKStatistics"].location != NSNotFound) ||
+                   ([desc rangeOfString:@"\"evs\""].location != NSNotFound);
+        if (hit) {
+            gJsonCount++;
+            gInJsonHook = YES;
+            NSString *s = [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+            if (s) {
+                NSString *line = [NSString stringWithFormat:@"{\"ts\":%lld,\"json\":%@}",
+                                  (long long)([[NSDate date] timeIntervalSince1970]*1000), s];
+                appendRawLine(@"json_dump.jsonl", line);
+            }
+            gInJsonHook = NO;
+            if (gJsonCount % 20 == 0) {
+                NSDictionary *attr = [[NSFileManager defaultManager]
+                    attributesOfItemAtPath:[docsDir() stringByAppendingPathComponent:@"json_dump.jsonl"] error:nil];
+                if (attr && [attr fileSize] > 8*1024*1024) gJsonCapWarned = YES;
+            }
+            if (gJsonCount % 10 == 1) L(@"[json] plaintext hit #%d len=%lu", gJsonCount, (unsigned long)out.length);
+        }
+    } @catch (id e) { gInJsonHook = NO; }
+    return out;
+}
+
+static void swizzleClass(Class cls, SEL sel, IMP newImp, IMP *origOut, const char *label) {
+    Class meta = object_getClass(cls);
+    if (!meta) { L(@"swizzleClass %s: NO META", label); return; }
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) { L(@"swizzleClass %s: NO METHOD %@", label, NSStringFromSelector(sel)); return; }
+    IMP orig = method_getImplementation(m);
+    if (orig == newImp) { L(@"swizzleClass %s: already", label); return; }
+    *origOut = (IMP)orig;
+    class_replaceMethod(meta, sel, newImp, method_getTypeEncoding(m));
+    L(@"swizzleClass %s OK orig=%p", label, orig);
 }
 
 #pragma mark - request swizzle (捕获实例 + 旁听)
@@ -317,7 +386,7 @@ static void execCmd(NSDictionary *cmd) {
         }
         if ([api isEqualToString:@"__inst"]) {
             NSDictionary *r = @{@"legacy":@(gModuleLegacy!=nil), @"turbo":@(gModuleTurbo!=nil),
-                                @"req":@(gReqCount), @"res":@(gResCount)};
+                                @"req":@(gReqCount), @"res":@(gResCount), @"json":@(gJsonCount)};
             NSData *jd = [NSJSONSerialization dataWithJSONObject:r options:0 error:nil];
             postResult(tag, api, jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}");
             return;
@@ -424,7 +493,7 @@ static void fixSiri(void) {
 }
 
 static void install(void) {
-    L(@"=== MtMrnProbe v9 install ===");
+    L(@"=== MtMrnProbe v9.2 install ===");
     // 先装 init swizzle，尽早捕获实例
     swizzle(NSClassFromString(@"MRNNetworkModule"),
             @selector(init), (IMP)my_init_legacy, (IMP*)&orig_init_legacy, "init_legacy");
@@ -444,7 +513,11 @@ static void install(void) {
     swizzle(cfs, @selector(dataTaskWithRequest:completionHandler:), (IMP)my_dt_ch, (IMP*)&orig_dt_ch, "dt_ch");
     swizzle(cfs, @selector(dataTaskWithRequest:), (IMP)my_dt_plain, (IMP*)&orig_dt_plain, "dt_plain");
     swizzle(cfs, @selector(uploadTaskWithRequest:fromData:completionHandler:), (IMP)my_ut, (IMP*)&orig_ut, "ut");
-    L(@"install done");
+    // v9.2: 抓 SAKStatistics 事件编码前的明文 JSON
+    swizzleClass([NSJSONSerialization class],
+                 @selector(dataWithJSONObject:options:error:),
+                 (IMP)my_json_data, (IMP*)&orig_json_data, "json_data");
+    L(@"install done json_hook=%d", orig_json_data != NULL);
 }
 
 static void writeBootMarker(void) {
