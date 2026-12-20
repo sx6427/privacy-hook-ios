@@ -132,6 +132,9 @@ static void logNativeRequest(NSURLRequest *rq) {
         if (body) {
             [rec setObject:@(body.length) forKey:@"bodyLen"];
             if (body.length > 0 && body.length < 60000) {
+                // v9.1: 总是记 base64（gzip 压缩 body 不是有效 UTF-8，需 base64 带回来解压）
+                NSString *b64 = [body base64EncodedStringWithOptions:0];
+                if (b64) [rec setObject:b64 forKey:@"bodyB64"];
                 NSString *bs = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
                 if (bs) [rec setObject:bs forKey:@"body"];
             }
