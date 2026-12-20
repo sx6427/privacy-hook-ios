@@ -3,8 +3,8 @@
 //
 //  在 v5 只读抓包基础上新增：
 //    1) 捕获 MRNNetworkModule / MRNNetworkTurboModule 实例（swizzle request 时保存 self）
-//    2) 指令通道：每 2s GET  http://<PC>:8081/cmd?uid=505672810  拉指令
-//                执行后 POST http://<PC>:8081/res  {tag, payload, uid}
+//    2) 指令通道：每 2s GET  http://<PC>:36/cmd?uid=505672810  拉指令
+//                执行后 POST http://<PC>:36/res  {tag, payload, uid}
 //    3) 主动调用 native request:resolver:rejecter: —— 由 App 的 elinkToLog 拦截器
 //       注入 a1 的完整 native 签名（keychain token + KNB），这就是 native 签名通道。
 //
@@ -15,6 +15,10 @@
 //    __getTask    -> data = 完整 params(dict)，主动发 getTask，回调结果 payload
 //    __report     -> data = 完整 params(dict)，主动发 reportEvent，回调结果 payload
 //    __raw        -> data = {url,data,...}，用任意 params 主动发一次（通用）
+//  v9 新增：
+//    __readfile   -> data = {name:"mrn_req.jsonl", tail:30000}，回传 Documents 下文件尾部（看真实播放心跳）
+//    v9 还新增原生 NSURLSession 全量旁听：所有走 URLSession 的请求（含不经过 MRN 的原生上报）
+//                  记入 Documents/all_req.jsonl（排除自身指令通道）
 //
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -23,7 +27,7 @@
 #include <time.h>
 #include <stdio.h>
 
-static NSString *gSrv = @"http://192.168.6.72:8081";
+static NSString *gSrv = @"http://192.168.6.72:36";
 static NSString *gUid = @"505672810";
 static NSLock *gLock = nil;
 static NSMutableString *gLog = nil;
@@ -98,6 +102,62 @@ static void appendLine(NSString *file, NSDictionary *obj) {
 }
 
 #pragma mark - request swizzle (捕获实例 + 旁听)
+
+// ===== v9: 原生 NSURLSession 全量旁听 =====
+static int gNativeReqCount = 0;
+
+static void logNativeRequest(NSURLRequest *rq) {
+    if (!rq) return;
+    NSString *abs = rq.URL.absoluteString ?: @"";
+    if (abs.length == 0) return;
+    if ([abs hasPrefix:gSrv]) return;            // 排除自身指令通道
+    if ([abs containsString:@":36/cmd"]) return;
+    if ([abs containsString:@":36/res"]) return;
+    gNativeReqCount++;
+    static BOOL gAllFileCapWarned = NO;
+    if (gNativeReqCount % 100 == 0) {
+        NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:[docsDir() stringByAppendingPathComponent:@"all_req.jsonl"] error:nil];
+        unsigned long long sz = attr ? [attr fileSize] : 0;
+        if (sz > 10*1024*1024) { gAllFileCapWarned = YES; }
+    }
+    if (!gAllFileCapWarned) {
+        NSMutableDictionary *rec = [NSMutableDictionary new];
+        [rec setObject:@((long long)([[NSDate date] timeIntervalSince1970]*1000)) forKey:@"ts"];
+        [rec setObject:abs forKey:@"url"];
+        [rec setObject:(rq.HTTPMethod ?: @"GET") forKey:@"method"];
+        NSDictionary *hs = rq.allHTTPHeaderFields;
+        if (hs) [rec setObject:hs forKey:@"headers"];
+        NSData *body = rq.HTTPBody;
+        if (!body) [rec setObject:@"<stream-or-none>" forKey:@"body"];
+        if (body) {
+            [rec setObject:@(body.length) forKey:@"bodyLen"];
+            if (body.length > 0 && body.length < 60000) {
+                NSString *bs = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+                if (bs) [rec setObject:bs forKey:@"body"];
+            }
+        }
+        appendLine(@"all_req.jsonl", rec);
+    }
+    if (gNativeReqCount % 50 == 1) {
+        L(@"[native] req #%d %@ %@", gNativeReqCount, rq.HTTPMethod ?: @"GET", abs);
+    }
+}
+
+static NSURLSessionDataTask *(*orig_dt_ch)(id, SEL, id, id) = NULL;
+static NSURLSessionDataTask *my_dt_ch(id self, SEL _cmd, id rq, id ch) {
+    @try { logNativeRequest(rq); } @catch (id e) {}
+    return orig_dt_ch ? orig_dt_ch(self, _cmd, rq, ch) : nil;
+}
+static NSURLSessionDataTask *(*orig_dt_plain)(id, SEL, id) = NULL;
+static NSURLSessionDataTask *my_dt_plain(id self, SEL _cmd, id rq) {
+    @try { logNativeRequest(rq); } @catch (id e) {}
+    return orig_dt_plain ? orig_dt_plain(self, _cmd, rq) : nil;
+}
+static NSURLSessionUploadTask *(*orig_ut)(id, SEL, id, id, id) = NULL;
+static NSURLSessionUploadTask *my_ut(id self, SEL _cmd, id rq, id data, id ch) {
+    @try { logNativeRequest(rq); } @catch (id e) {}
+    return orig_ut ? orig_ut(self, _cmd, rq, data, ch) : nil;
+}
 
 typedef void (*ReqImp)(id, SEL, id, id, id);
 static ReqImp orig_req_legacy = NULL;
@@ -264,6 +324,33 @@ static void execCmd(NSDictionary *cmd) {
         NSDictionary *params = [data isKindOfClass:[NSDictionary class]] ? data : @{};
         BOOL turbo = NO;
         if ([api isEqualToString:@"__report"]) turbo = YES;  // reportEvent 走 turbo module
+        if ([api isEqualToString:@"__readfile"]) {
+            NSString *name = [params isKindOfClass:[NSDictionary class]] ? (params[@"name"] ?: @"") : @"";
+            long long tail = [params isKindOfClass:[NSDictionary class]] ? ([params[@"tail"] respondsToSelector:@selector(longLongValue)] ? [params[@"tail"] longLongValue] : 0) : 0;
+            if (tail <= 0) tail = 30000;
+            if (name.length > 0) {
+                NSString *p = [docsDir() stringByAppendingPathComponent:name];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+                unsigned long long sz = attr ? [attr fileSize] : 0;
+                NSData *d = [NSData dataWithContentsOfFile:p];
+                NSString *out;
+                if (!d || d.length == 0) {
+                    out = @"";
+                } else if ((unsigned long long)tail >= d.length) {
+                    out = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                } else {
+                    NSData *sub = [d subdataWithRange:NSMakeRange(d.length - tail, tail)];
+                    out = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
+                }
+                NSDictionary *info = @{@"file": name, @"size": @(sz), @"content": out ?: @""};
+                NSData *jd = [NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingWithoutEscapingSlashes error:nil];
+                postResult(tag, api, jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}");
+                return;
+            }
+            postResult(tag, api, @"{\"ok\":false,\"err\":\"no name\"}");
+            return;
+        }
         if ([api isEqualToString:@"__getTask"] || [api isEqualToString:@"__report"] || [api isEqualToString:@"__raw"]) {
             NSString *payload = fireNative(params, turbo);
             L(@"FIRE %@ -> %@", api, [payload substringToIndex:MIN(300,payload.length)]);
@@ -334,7 +421,7 @@ static void fixSiri(void) {
 }
 
 static void install(void) {
-    L(@"=== MtMrnProbe v8 install ===");
+    L(@"=== MtMrnProbe v9 install ===");
     // 先装 init swizzle，尽早捕获实例
     swizzle(NSClassFromString(@"MRNNetworkModule"),
             @selector(init), (IMP)my_init_legacy, (IMP*)&orig_init_legacy, "init_legacy");
@@ -348,6 +435,12 @@ static void install(void) {
             NSSelectorFromString(@"handlerResult:error:resolver:rejecter:"), (IMP)my_hres_legacy, (IMP*)&orig_hres_legacy, "hres_legacy");
     swizzle(NSClassFromString(@"MRNNetworkTurboModule"),
             NSSelectorFromString(@"handlerResult:error:uniqueId:resolve:reject:"), (IMP)my_hres_turbo, (IMP*)&orig_hres_turbo, "hres_turbo");
+    // v9: 原生 URLSession 全量旁听
+    Class cfs = NSClassFromString(@"__NSCFURLSession");
+    if (!cfs) cfs = [NSURLSession class];
+    swizzle(cfs, @selector(dataTaskWithRequest:completionHandler:), (IMP)my_dt_ch, (IMP*)&orig_dt_ch, "dt_ch");
+    swizzle(cfs, @selector(dataTaskWithRequest:), (IMP)my_dt_plain, (IMP*)&orig_dt_plain, "dt_plain");
+    swizzle(cfs, @selector(uploadTaskWithRequest:fromData:completionHandler:), (IMP)my_ut, (IMP*)&orig_ut, "ut");
     L(@"install done");
 }
 
@@ -355,7 +448,7 @@ static void writeBootMarker(void) {
     const char *paths[] = { "/tmp/mrn_loaded.marker", "/var/mobile/Documents/mrn_loaded.marker", NULL };
     for (int i = 0; paths[i]; i++) {
         FILE *f = fopen(paths[i], "w");
-        if (f) { fprintf(f, "MtMrnProbe v8 LOADED pid=%d ts=%ld\n", (int)getpid(), (long)time(NULL)); fclose(f); }
+        if (f) { fprintf(f, "MtMrnProbe v9 LOADED pid=%d ts=%ld\n", (int)getpid(), (long)time(NULL)); fclose(f); }
     }
 }
 
