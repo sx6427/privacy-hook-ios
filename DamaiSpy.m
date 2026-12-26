@@ -1380,6 +1380,99 @@ static NSString *dmDXDiag(NSString *needle) {
     return report ?: @"(nil)";
 }
 
+// v8.3: 在 widget 树里递归找「有 eventAttrs 且文字包含 needle」的节点
+static void dmCollectEventNodes(id node, NSString *needle, NSMutableArray *out, int depth) {
+    if (!node || depth > 50) return;
+    @try {
+        NSString *txt = nil;
+        @try { id t = [node valueForKey:@"text"]; if ([t isKindOfClass:[NSString class]]) txt = t; } @catch (id e) {}
+        id ev = nil;
+        @try { ev = [node valueForKey:@"eventAttrs"]; } @catch (id e) {}
+        BOOL hasEv = ([ev isKindOfClass:[NSDictionary class]] && [(NSDictionary *)ev count] > 0);
+        if (hasEv && (!needle.length || (txt.length && [txt rangeOfString:needle].location != NSNotFound))) [out addObject:node];
+        NSArray *kids = nil;
+        @try { id k = [node valueForKey:@"children"]; if ([k isKindOfClass:[NSArray class]]) kids = k; } @catch (id e) {}
+        for (id k in kids) dmCollectEventNodes(k, needle, out, depth + 1);
+    } @catch (id e) {}
+}
+
+// v8.3 dxpost：绕过手势/DXEventDispatcher.onTap，直接找带 eventAttrs 的 widget 节点并触发事件
+// （postEvent:/onEvent: 只依赖 event.eventId + 节点 eventAttrs，不依赖触摸坐标）
+static NSString *dmDXPost(NSString *needle) {
+    __block NSString *report = nil;
+    dmRunOnMain(^{
+        NSMutableString *r = [NSMutableString string];
+        @try {
+            UIView *tv = dmFindInWindows(needle) ?: dmFindByText(needle);
+            if (!tv) { report = @"未找到文本节点"; return; }
+            Class dxc = NSClassFromString(@"DXRootView");
+            UIView *root = tv.superview;
+            while (root && dxc && ![root isKindOfClass:dxc]) root = root.superview;
+            if (!root) { report = @"未找到 DXRootView"; return; }
+            SEL selFlat = NSSelectorFromString(@"dx_getFlattendNode");
+            id flat = [root respondsToSelector:selFlat] ? ((id (*)(id, SEL))objc_msgSend)(root, selFlat) : nil;
+            NSMutableArray *nodes = [NSMutableArray array];
+            if (flat) {
+                NSArray *kids = nil;
+                @try { id k = [flat valueForKey:@"children"]; if ([k isKindOfClass:[NSArray class]]) kids = k; } @catch (id e) {}
+                for (id k in kids) dmCollectEventNodes(k, needle, nodes, 0);
+                if (!nodes.count) dmCollectEventNodes(flat, needle, nodes, 0);
+            }
+            if (!nodes.count) {
+                SEL selWN = NSSelectorFromString(@"dx_getWidgetNode");
+                if ([root respondsToSelector:selWN]) {
+                    id wn = ((id (*)(id, SEL))objc_msgSend)(root, selWN);
+                    dmCollectEventNodes(wn, needle, nodes, 0);
+                }
+            }
+            [r appendFormat:@"candidates=%lu\n", (unsigned long)nodes.count];
+            for (NSUInteger i = 0; i < nodes.count; i++) {
+                id n = nodes[i];
+                NSString *tx = @"";
+                @try { id t = [n valueForKey:@"text"]; if ([t isKindOfClass:[NSString class]]) tx = t; } @catch (id e) {}
+                id ev = nil; @try { ev = [n valueForKey:@"eventAttrs"]; } @catch (id e) {}
+                [r appendFormat:@"  [%lu] %@ text=%@ ev=%@\n", (unsigned long)i, NSStringFromClass([n class]), tx, ev];
+            }
+            if (!nodes.count) { report = [r copy]; return; }
+            id node = nodes.firstObject;
+            NSDictionary *evAttrs = nil;
+            @try { evAttrs = [node valueForKey:@"eventAttrs"]; } @catch (id e) {}
+            unsigned long long eid = 0;
+            for (id key in evAttrs) {
+                if ([key respondsToSelector:@selector(longLongValue)]) { eid = (unsigned long long)[key longLongValue]; break; }
+            }
+            [r appendFormat:@"use eventId=%llu (%#llx)\n", eid, eid];
+            Class evc = NSClassFromString(@"DXEvent");
+            if (!evc) { [r appendString:@"DXEvent 类不存在\n"]; report = [r copy]; return; }
+            id ev = nil;
+            SEL selInit = NSSelectorFromString(@"initWithEventId:");
+            if ([(id)evc instancesRespondToSelector:selInit]) {
+                ev = ((id (*)(id, SEL, unsigned long long))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)((id)evc, @selector(alloc)), selInit, eid);
+            }
+            [r appendFormat:@"event=%@\n", ev ? NSStringFromClass([ev class]) : @"nil"];
+            if (ev) {
+                SEL selSetW = NSSelectorFromString(@"setWidget:");
+                if ([ev respondsToSelector:selSetW]) { ((void (*)(id, SEL, id))objc_msgSend)(ev, selSetW, node); [r appendString:@"setWidget ok\n"]; }
+                SEL selOn = NSSelectorFromString(@"onEvent:");
+                BOOL onOk = NO;
+                if ([node respondsToSelector:selOn]) {
+                    @try { onOk = ((BOOL (*)(id, SEL, id))objc_msgSend)(node, selOn, ev); } @catch (id e) { [r appendFormat:@"onEvent EXC %@\n", e]; }
+                }
+                [r appendFormat:@"onEvent=%d\n", (int)onOk];
+                if (!onOk) {
+                    SEL selPost = NSSelectorFromString(@"postEvent:");
+                    if ([node respondsToSelector:selPost]) {
+                        @try { BOOL p = ((BOOL (*)(id, SEL, id))objc_msgSend)(node, selPost, ev); [r appendFormat:@"postEvent=%d\n", (int)p]; }
+                        @catch (id e) { [r appendFormat:@"postEvent EXC %@\n", e]; }
+                    }
+                }
+            }
+        } @catch (id e) { [r appendFormat:@"EXC %@\n", e]; }
+        report = [r copy];
+    });
+    return report ?: @"(nil)";
+}
+
 // ---------------- 弹窗 / 模态层处理（v8.2）----------------
 // 抢热门票时点「立即提交」会弹中间弹窗（确认下单 / 观演人校验 / 风险提示），
 // 必须在几百毫秒内点掉，否则票就没了。
@@ -3252,6 +3345,8 @@ static void execCmd(NSDictionary *cmd) {
         writeOut(dmDXFire(cmd[@"txt"] ?: @"立即提交"));
     } else if ([c isEqualToString:@"dxdiag"]) {
         writeOut(dmDXDiag(cmd[@"txt"] ?: @"立即提交"));
+    } else if ([c isEqualToString:@"dxpost"]) {
+        writeOut(dmDXPost(cmd[@"txt"] ?: @"立即提交"));
     } else if ([c isEqualToString:@"memfind"]) {
         NSString *hex = cmd[@"hex"] ?: @"a9bd5ff8a90157f6";
         NSMutableData *pat = [NSMutableData data];
