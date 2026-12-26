@@ -1285,7 +1285,7 @@ static NSString *dmDXFire(NSString *needle) {
             SEL selHit = NSSelectorFromString(@"hitTest:eventID:");
             id flat = [root respondsToSelector:selFlat] ? ((id (*)(id, SEL))objc_msgSend)(root, selFlat) : nil;
             [r appendFormat:@"flat=%@ root.frame=%@ sup=%@ sup.frame=%@\n", flat ? NSStringFromClass([flat class]) : @"nil",
-             NSStringFromCGRect(root.frame), supV ? NSStringFromClass([supV class]) : @"nil", supV ? NSStringFromCGRect(supV.frame) : CGRectZero];
+             NSStringFromCGRect(root.frame), supV ? NSStringFromClass([supV class]) : @"nil", NSStringFromCGRect(supV ? supV.frame : CGRectZero)];
             if (flat && [flat respondsToSelector:selHit]) {
                 id hit = ((id (*)(id, SEL, CGPoint, unsigned long long))objc_msgSend)(flat, selHit, gFakeLoc, 0x11316e336ae7ULL);
                 [r appendFormat:@"hitTest=%@\n", hit ? [NSString stringWithFormat:@"%@", hit] : @"nil"];
@@ -1335,7 +1335,7 @@ static NSString *dmDXDiag(NSString *needle) {
             CGPoint pWin = [tv convertPoint:c toView:nil];
             [r appendFormat:@"tv=%@ frame=%@ bounds=%@\n", NSStringFromClass([tv class]), NSStringFromCGRect(tv.frame), NSStringFromCGRect(tv.bounds)];
             [r appendFormat:@"root=%@ frame=%@ bounds=%@\n", NSStringFromClass([root class]), NSStringFromCGRect(root.frame), NSStringFromCGRect(root.bounds)];
-            [r appendFormat:@"root.superview=%@ frame=%@\n", sup ? NSStringFromClass([sup class]) : @"nil", sup ? NSStringFromCGRect(sup.frame) : CGRectZero];
+            [r appendFormat:@"root.superview=%@ frame=%@\n", sup ? NSStringFromClass([sup class]) : @"nil", NSStringFromCGRect(sup ? sup.frame : CGRectZero)];
             [r appendFormat:@"pt: tvCenter=%@ pRoot=%@ pSup=%@ pWin=%@\n", NSStringFromCGPoint(c), NSStringFromCGPoint(pRoot), NSStringFromCGPoint(pSup), NSStringFromCGPoint(pWin)];
             SEL selFlat = NSSelectorFromString(@"dx_getFlattendNode");
             SEL selHit = NSSelectorFromString(@"hitTest:eventID:");
