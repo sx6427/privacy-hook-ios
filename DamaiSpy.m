@@ -35,7 +35,7 @@
 #import <mach-o/dyld.h>
 #import <libkern/OSCacheControl.h>
 
-static NSString *const kVer = @"v8.2-popup";
+static NSString *const kVer = @"v8.3-dxdiag";
 
 // ---------------- 日志 ----------------
 static NSLock *gLock;
@@ -1273,9 +1273,24 @@ static NSString *dmDXFire(NSString *needle) {
         id disp = nil;
         @try { disp = [root performSelector:@selector(eventDispatcher)]; } @catch (id e) {}
         if (!disp) { report = @"eventDispatcher 为空"; return; }
-        // 目标坐标（转换成 rootView 坐标系）
-        gFakeLoc = [tv convertPoint:CGPointMake(CGRectGetMidX(tv.bounds), CGRectGetMidY(tv.bounds)) toView:root];
-        [r appendFormat:@"目标点(rootView坐标)=(%.0f,%.0f) dispatcher=%@\n", gFakeLoc.x, gFakeLoc.y, NSStringFromClass([disp class])];
+        // 目标坐标：onTap 内部取 [gesture locationInView: rootView.superview] 再 hitTest，
+        // 所以伪造点必须是 rootView.superview 坐标系（v8.3 修正；v8.2 之前给的是 root 坐标）
+        UIView *supV = root.superview;
+        CGPoint tvC = CGPointMake(CGRectGetMidX(tv.bounds), CGRectGetMidY(tv.bounds));
+        gFakeLoc = [tv convertPoint:tvC toView:(supV ?: root)];
+        [r appendFormat:@"目标点(superview坐标)=(%.1f,%.1f) dispatcher=%@\n", gFakeLoc.x, gFakeLoc.y, NSStringFromClass([disp class])];
+        // v8.3 诊断：按 onTap 同款路径先做一次 hitTest，看能不能命中带事件的 widget
+        @try {
+            SEL selFlat = NSSelectorFromString(@"dx_getFlattendNode");
+            SEL selHit = NSSelectorFromString(@"hitTest:eventID:");
+            id flat = [root respondsToSelector:selFlat] ? ((id (*)(id, SEL))objc_msgSend)(root, selFlat) : nil;
+            [r appendFormat:@"flat=%@ root.frame=%@ sup=%@ sup.frame=%@\n", flat ? NSStringFromClass([flat class]) : @"nil",
+             NSStringFromCGRect(root.frame), supV ? NSStringFromClass([supV class]) : @"nil", supV ? NSStringFromCGRect(supV.frame) : CGRectZero];
+            if (flat && [flat respondsToSelector:selHit]) {
+                id hit = ((id (*)(id, SEL, CGPoint, unsigned long long))objc_msgSend)(flat, selHit, gFakeLoc, 0x11316e336ae7ULL);
+                [r appendFormat:@"hitTest=%@\n", hit ? [NSString stringWithFormat:@"%@", hit] : @"nil"];
+            }
+        } @catch (id e) { [r appendFormat:@"diag EXC %@\n", e]; }
         // 找 tap 手势
         UIGestureRecognizer *tap = nil;
         for (UIGestureRecognizer *g in root.gestureRecognizers)
@@ -1300,6 +1315,70 @@ static NSString *dmDXFire(NSString *needle) {
     return report ?: @"(nil)";
 }
 
+
+// v8.3 诊断：复刻 onTap 的 hitTest 路径 + 打印 widget 树（只读，不触发点击）
+static NSString *dmDXDiag(NSString *needle) {
+    __block NSString *report = nil;
+    dmRunOnMain(^{
+        NSMutableString *r = [NSMutableString string];
+        @try {
+            UIView *tv = dmFindInWindows(needle) ?: dmFindByText(needle);
+            if (!tv) { report = @"未找到文本节点"; return; }
+            Class dxc = NSClassFromString(@"DXRootView");
+            UIView *root = tv.superview;
+            while (root && dxc && ![root isKindOfClass:dxc]) root = root.superview;
+            if (!root) { report = @"未找到 DXRootView"; return; }
+            UIView *sup = root.superview;
+            CGPoint c = CGPointMake(CGRectGetMidX(tv.bounds), CGRectGetMidY(tv.bounds));
+            CGPoint pRoot = [tv convertPoint:c toView:root];
+            CGPoint pSup = sup ? [tv convertPoint:c toView:sup] : pRoot;
+            CGPoint pWin = [tv convertPoint:c toView:nil];
+            [r appendFormat:@"tv=%@ frame=%@ bounds=%@\n", NSStringFromClass([tv class]), NSStringFromCGRect(tv.frame), NSStringFromCGRect(tv.bounds)];
+            [r appendFormat:@"root=%@ frame=%@ bounds=%@\n", NSStringFromClass([root class]), NSStringFromCGRect(root.frame), NSStringFromCGRect(root.bounds)];
+            [r appendFormat:@"root.superview=%@ frame=%@\n", sup ? NSStringFromClass([sup class]) : @"nil", sup ? NSStringFromCGRect(sup.frame) : CGRectZero];
+            [r appendFormat:@"pt: tvCenter=%@ pRoot=%@ pSup=%@ pWin=%@\n", NSStringFromCGPoint(c), NSStringFromCGPoint(pRoot), NSStringFromCGPoint(pSup), NSStringFromCGPoint(pWin)];
+            SEL selFlat = NSSelectorFromString(@"dx_getFlattendNode");
+            SEL selHit = NSSelectorFromString(@"hitTest:eventID:");
+            typedef id (*DMHitFn)(id, SEL, CGPoint, unsigned long long);
+            unsigned long long eid = 0x11316e336ae7ULL;
+            id flat = [root respondsToSelector:selFlat] ? ((id (*)(id, SEL))objc_msgSend)(root, selFlat) : nil;
+            [r appendFormat:@"flat=%@ hitSel=%d\n", flat ? NSStringFromClass([flat class]) : @"nil", (int)[flat respondsToSelector:selHit]];
+            if (flat) {
+                for (NSString *k in @[@"alpha", @"visibility", @"enabled"]) {
+                    @try { [r appendFormat:@" flat.%@=%@\n", k, [flat valueForKey:k]]; } @catch (id e) { [r appendFormat:@" flat.%@ EXC\n", k]; }
+                }
+                @try { id rv = [flat valueForKey:@"renderingView"]; [r appendFormat:@" flat.renderingView=%@\n", rv ?: @"nil"]; } @catch (id e) { [r appendFormat:@" flat.renderingView EXC\n"]; }
+                @try { [r appendFormat:@" flat.eventAttrs=%@\n", [flat valueForKey:@"eventAttrs"]]; } @catch (id e) {}
+                if ([flat respondsToSelector:selHit]) {
+                    id h1 = ((DMHitFn)objc_msgSend)(flat, selHit, pSup, eid);
+                    [r appendFormat:@" hit(pSup)=%@\n", h1 ? [NSString stringWithFormat:@"%@", h1] : @"nil"];
+                    id h2 = ((DMHitFn)objc_msgSend)(flat, selHit, pRoot, eid);
+                    [r appendFormat:@" hit(pRoot)=%@\n", h2 ? [NSString stringWithFormat:@"%@", h2] : @"nil"];
+                }
+                @try {
+                    NSArray *kids = [flat valueForKey:@"children"];
+                    [r appendFormat:@" children=%lu\n", (unsigned long)kids.count];
+                    int idx = 0;
+                    for (id kid in kids) {
+                        [r appendFormat:@"  kid[%d]=%@ ", idx, NSStringFromClass([kid class])];
+                        @try { [r appendFormat:@"alpha=%@ vis=%@ en=%@ ", [kid valueForKey:@"alpha"], [kid valueForKey:@"visibility"], [kid valueForKey:@"enabled"]]; } @catch (id e) {}
+                        @try { [r appendFormat:@"ev=%@ ", [kid valueForKey:@"eventAttrs"]]; } @catch (id e) {}
+                        if ([kid respondsToSelector:selHit]) {
+                            id kh = ((DMHitFn)objc_msgSend)(kid, selHit, pSup, eid);
+                            [r appendFormat:@"hitSup=%@", kh ? NSStringFromClass([kh class]) : @"nil"];
+                            id kh2 = ((DMHitFn)objc_msgSend)(kid, selHit, pRoot, eid);
+                            [r appendFormat:@" hitRoot=%@", kh2 ? NSStringFromClass([kh2 class]) : @"nil"];
+                        }
+                        [r appendString:@"\n"];
+                        idx++;
+                    }
+                } @catch (id e) { [r appendFormat:@" children EXC %@\n", e]; }
+            }
+        } @catch (id e) { [r appendFormat:@"EXC %@\n", e]; }
+        report = [r copy];
+    });
+    return report ?: @"(nil)";
+}
 
 // ---------------- 弹窗 / 模态层处理（v8.2）----------------
 // 抢热门票时点「立即提交」会弹中间弹窗（确认下单 / 观演人校验 / 风险提示），
@@ -1348,6 +1427,26 @@ static NSArray<UIWindow *> *dmAllWindows(void) {
     return out;
 }
 
+// v8.3: 键盘/文本效果窗口不是模态层（确认页上 UITextEffectsWindow level=10 会让旧闸门 modalPresent 恒真）
+static BOOL dmIsKeyboardLikeWindow(UIWindow *w) {
+    if (!w) return NO;
+    NSString *cn = NSStringFromClass([w class]);
+    if ([cn rangeOfString:@"TextEffects"].location != NSNotFound ||
+        [cn rangeOfString:@"Keyboard"].location != NSNotFound) return YES;
+    UIViewController *rvc = w.rootViewController;
+    if (rvc) {
+        NSString *rn = NSStringFromClass([rvc class]);
+        if ([rn rangeOfString:@"InputWindowController"].location != NSNotFound ||
+            [rn rangeOfString:@"Keyboard"].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+static NSString *dmPopTrim(NSString *s) {
+    if (![s isKindOfClass:[NSString class]]) return @"";
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
 // 视图文字（补 accessibilityLabel —— WebView / 自绘按钮靠这个）
 static NSString *dmAnyText(UIView *v) {
     NSString *t = viewText(v);
@@ -1365,7 +1464,7 @@ static BOOL dmVisible(UIView *v) {
 static BOOL dmFireAlertAction(UIAlertController *ac, NSString *needle, NSMutableString *r) {
     for (UIAlertAction *a in ac.actions) {
         NSString *t = a.title;
-        if (!t.length || [t rangeOfString:needle].location == NSNotFound) continue;
+        if (!t.length || ![dmPopTrim(t) isEqualToString:needle]) continue;   // v8.3: 精确匹配，防误点
         [r appendFormat:@"ALERT action=\"%@\" style=%ld\n", t, (long)a.style];
         id h = nil;
         Ivar iv = class_getInstanceVariable([UIAlertAction class], "_handler");
@@ -1458,6 +1557,25 @@ static UIView *dmFindInWindows(NSString *needle) {
     return nil;
 }
 
+// v8.3: 弹窗按钮必须精确等于白名单词（避免「确认」误命中标题「确认购买」）；
+// 同时跳过键盘/文本效果窗口，不把它们当弹窗内容
+static UIView *dmFindInWindowsExact(NSString *needle) {
+    for (UIWindow *w in dmAllWindows()) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        if (dmIsKeyboardLikeWindow(w)) continue;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+        while (stack.count) {
+            UIView *v = [stack lastObject]; [stack removeLastObject];
+            if (dmVisible(v)) {
+                NSString *t = dmAnyText(v);
+                if (t.length && [dmPopTrim(t) isEqualToString:needle]) return v;
+            }
+            for (UIView *s in v.subviews) [stack addObject:s];
+        }
+    }
+    return nil;
+}
+
 // 弹窗里点一次（覆盖 UIAlertController / DinamicX / 普通控件）
 static BOOL dmPopFireOne(NSString *needle, NSMutableString *r) {
     // 黑名单保护：绝不能点「取消 / 放弃 / 返回」
@@ -1477,8 +1595,8 @@ static BOOL dmPopFireOne(NSString *needle, NSMutableString *r) {
             vc = vc.presentedViewController;
         }
     }
-    // 2) 视图层
-    UIView *tv = dmFindInWindows(needle);
+    // 2) 视图层（v8.3: 精确匹配按钮文字）
+    UIView *tv = dmFindInWindowsExact(needle);
     if (!tv) return NO;
     [r appendFormat:@"node=%@ frame=%@ txt=%@\n", NSStringFromClass([tv class]),
      NSStringFromCGRect(tv.frame), clip(dmAnyText(tv), 40)];
@@ -1527,6 +1645,7 @@ static BOOL dmPopPresent(NSMutableString *why) {
     int visibleWins = 0;
     for (UIWindow *w in ws) {
         if (w.hidden || w.alpha < 0.01) continue;
+        if (dmIsKeyboardLikeWindow(w)) continue;   // v8.3: 键盘窗不算模态层
         visibleWins++;
         if (w.windowLevel > UIWindowLevelNormal + 0.01) {
             if (why) [why appendFormat:@"window level=%.1f %@\n", w.windowLevel, NSStringFromClass([w class])];
@@ -3131,6 +3250,8 @@ static void execCmd(NSDictionary *cmd) {
         writeOut(dmRunJS2(code));
     } else if ([c isEqualToString:@"dxfire"]) {
         writeOut(dmDXFire(cmd[@"txt"] ?: @"立即提交"));
+    } else if ([c isEqualToString:@"dxdiag"]) {
+        writeOut(dmDXDiag(cmd[@"txt"] ?: @"立即提交"));
     } else if ([c isEqualToString:@"memfind"]) {
         NSString *hex = cmd[@"hex"] ?: @"a9bd5ff8a90157f6";
         NSMutableData *pat = [NSMutableData data];
