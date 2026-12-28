@@ -179,6 +179,16 @@ static id my_nil_obj(id self, SEL _cmd, id a) {
 static id my_nil_obj2(id self, SEL _cmd, id a, id b) {
     return nil;
 }
+static id my_heimdall_sharedInstance(id self, SEL _cmd) {
+    // Return a real (zero-initialized) NEHeimdall object without running the
+    // obfuscated original +sharedInstance, which contains anti-debug traps.
+    static id inst = nil;
+    if (inst == nil) {
+        Class c = objc_getClass("NEHeimdall");
+        if (c != Nil) inst = class_createInstance(c, 0);
+    }
+    return inst;
+}
 
 static void IMDisableRiskControl(void) {
     // Skip Umeng analytics (its config/reachability init crashes on this re-signed iOS 14.6 app).
@@ -225,14 +235,13 @@ static void IMDisableRiskControl(void) {
         IMLog(@"hooked HSDKLib getZInfo");
     }
 
-    // Disable the obfuscated NetEase safeguard worker that calls
-    // +[NEHeimdall sharedInstance] (it traps during SPA setup). Only stop
-    // the top-level worker entry; do NOT make MStuffSergeant return nil,
-    // because its caller retries in a tight loop while it is nil.
-    Class massComm = objc_getClass("MassComnunicetion");
-    if (massComm != Nil) {
-        if (IMSwizzleInstance(massComm, @selector(balanceBeam), (IMP)my_void_silent, NULL)) {
-            IMLog(@"hooked MassComnunicetion -balanceBeam (silent)");
+    // NetEase Heimdall's obfuscated +sharedInstance contains anti-debug traps.
+    // Returning nil makes its caller spin forever, and skipping balanceBeam
+    // stalls startup; instead return a valid zero-initialized singleton.
+    Class heimdall = objc_getClass("NEHeimdall");
+    if (heimdall != Nil) {
+        if (IMSwizzleClass(heimdall, @selector(sharedInstance), (IMP)my_heimdall_sharedInstance, NULL)) {
+            IMLog(@"hooked NEHeimdall +sharedInstance -> dummy instance");
         }
     }
 
@@ -324,7 +333,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v10 (Umeng + Bugly + BaiduSafe + risk + NetEase balanceBeam silent); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v11 (Umeng + Bugly + BaiduSafe + risk + Heimdall dummy singleton); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
