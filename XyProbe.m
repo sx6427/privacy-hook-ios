@@ -6,6 +6,7 @@
 #import <string.h>
 #import <time.h>
 #import <execinfo.h>
+#import <stdlib.h>
 
 static NSString *const kSpoofShortVersion = @"1.9.21";
 static NSString *const kSpoofBuildVersion = @"323";
@@ -232,6 +233,46 @@ static id my_safeguard_sharedInstance(id self, SEL _cmd) {
     return inst;
 }
 
+#pragma mark - Startup stage tracing
+
+static void (*orig_spaSetup)(id, SEL);
+static void my_trace_spaSetup(id self, SEL _cmd) {
+    IMLog(@"enter YXLifecycleSpa -spaSetup");
+    orig_spaSetup(self, _cmd);
+    IMLog(@"exit YXLifecycleSpa -spaSetup");
+}
+static void (*orig_loadCNDData)(id, SEL);
+static void my_trace_loadCNDData(id self, SEL _cmd) {
+    IMLog(@"enter MTSpaManager -loadCNDData");
+    orig_loadCNDData(self, _cmd);
+    IMLog(@"exit MTSpaManager -loadCNDData");
+}
+static id (*orig_startRequest)(id, SEL, id, id);
+static id my_trace_startRequest(id self, SEL _cmd, id a, id b) {
+    IMLog(@"enter MTBaseRequest -startWithSuccess:failure:");
+    id r = orig_startRequest(self, _cmd, a, b);
+    IMLog(@"exit MTBaseRequest -startWithSuccess:failure: -> %@", r);
+    return r;
+}
+static void (*orig_initBMK)(id, SEL, id);
+static void my_trace_initBMK(id self, SEL _cmd, id a) {
+    IMLog(@"enter YXLifecycleLBS -initBMKConfig:");
+    orig_initBMK(self, _cmd, a);
+    IMLog(@"exit YXLifecycleLBS -initBMKConfig:");
+}
+static void (*orig_setupUUID)(id, SEL);
+static void my_trace_setupUUID(id self, SEL _cmd) {
+    IMLog(@"enter YXLifecycleMouTai -setupUUID");
+    orig_setupUUID(self, _cmd);
+    IMLog(@"exit YXLifecycleMouTai -setupUUID");
+}
+static void my_atexit_handler(void) {
+    IMLog(@"atexit called");
+    void *bt[16];
+    int n = backtrace(bt, 16);
+    for (int i = 0; i < n; i++) IMLog(@"  exit-bt[%d]=%p", i, bt[i]);
+}
+
 static void IMDisableRiskControl(void) {
     // Skip Umeng analytics (its config/reachability init crashes on this re-signed iOS 14.6 app).
     Class umLife = objc_getClass("YXLifecycleUmeng");
@@ -342,6 +383,39 @@ static void IMDisableRiskControl(void) {
         IMSwizzleClass(jb, @selector(isTheApplicationTamperedWith), (IMP)my_bool_no, NULL);
         IMLog(@"hooked NTESVCJailbreakCheck");
     }
+
+    // Startup tracing wrappers: log entry/exit of the next lifecycle and SPA
+    // steps so a silent exit/hang can be localized to an exact method.
+    Class lifeSpa = objc_getClass("YXLifecycleSpa");
+    if (lifeSpa != Nil) {
+        if (IMSwizzleInstance(lifeSpa, @selector(spaSetup), (IMP)my_trace_spaSetup, (IMP *)&orig_spaSetup)) {
+            IMLog(@"wrapped YXLifecycleSpa -spaSetup");
+        }
+    }
+    Class spaMgr = objc_getClass("MTSpaManager");
+    if (spaMgr != Nil) {
+        if (IMSwizzleInstance(spaMgr, @selector(loadCNDData), (IMP)my_trace_loadCNDData, (IMP *)&orig_loadCNDData)) {
+            IMLog(@"wrapped MTSpaManager -loadCNDData");
+        }
+    }
+    Class baseReq = objc_getClass("MTBaseRequest");
+    if (baseReq != Nil) {
+        if (IMSwizzleInstance(baseReq, @selector(startWithSuccess:failure:), (IMP)my_trace_startRequest, (IMP *)&orig_startRequest)) {
+            IMLog(@"wrapped MTBaseRequest -startWithSuccess:failure:");
+        }
+    }
+    Class lifeLBS = objc_getClass("YXLifecycleLBS");
+    if (lifeLBS != Nil) {
+        if (IMSwizzleInstance(lifeLBS, @selector(initBMKConfig:), (IMP)my_trace_initBMK, (IMP *)&orig_initBMK)) {
+            IMLog(@"wrapped YXLifecycleLBS -initBMKConfig:");
+        }
+    }
+    Class lifeMouTai = objc_getClass("YXLifecycleMouTai");
+    if (lifeMouTai != Nil) {
+        if (IMSwizzleInstance(lifeMouTai, @selector(setupUUID), (IMP)my_trace_setupUUID, (IMP *)&orig_setupUUID)) {
+            IMLog(@"wrapped YXLifecycleMouTai -setupUUID");
+        }
+    }
 }
 
 static void IMInstallHooks(void) {
@@ -395,12 +469,13 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v15 (Heimdall disableOptions cycling + backtrace); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v16 (startup tracing + atexit); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
     @autoreleasepool {
         IMLog(@"dylib loaded");
+        atexit(my_atexit_handler);
         IMInstallHooks();
     }
 }
