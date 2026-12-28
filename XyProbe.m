@@ -222,19 +222,13 @@ static void IMDisableRiskControl(void) {
     }
 
     // Disable the obfuscated NetEase safeguard worker that calls
-    // +[NEHeimdall sharedInstance] (it traps during SPA setup). Hooking
-    // sharedInstance itself to nil makes callers spin, so stop the worker
-    // entry point and its helper instead.
+    // +[NEHeimdall sharedInstance] (it traps during SPA setup). Only stop
+    // the top-level worker entry; do NOT make MStuffSergeant return nil,
+    // because its caller retries in a tight loop while it is nil.
     Class massComm = objc_getClass("MassComnunicetion");
     if (massComm != Nil) {
         if (IMSwizzleInstance(massComm, @selector(balanceBeam), (IMP)my_void_noop, NULL)) {
             IMLog(@"hooked MassComnunicetion -balanceBeam");
-        }
-    }
-    Class stuff = objc_getClass("MStuffSergeant");
-    if (stuff != Nil) {
-        if (IMSwizzleClass(stuff, @selector(airqvalityindex:ign:), (IMP)my_nil_obj2, NULL)) {
-            IMLog(@"hooked MStuffSergeant +airqvalityindex:ign: -> nil");
         }
     }
 
@@ -326,7 +320,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v8 (Umeng + Bugly + BaiduSafe + risk + NetEase worker disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v9 (Umeng + Bugly + BaiduSafe + risk + NetEase balanceBeam disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
