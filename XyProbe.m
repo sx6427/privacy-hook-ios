@@ -168,6 +168,24 @@ static BOOL my_bool_no(id self, SEL _cmd) {
     IMLog(@"suppressed %@ %@ -> NO", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
     return NO;
 }
+static BOOL my_bool_no_obj(id self, SEL _cmd, id a) {
+    IMLog(@"suppressed %@ %@ -> NO", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return NO;
+}
+static BOOL my_bool_no_obj2(id self, SEL _cmd, id a, id b) {
+    IMLog(@"suppressed %@ %@ -> NO", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return NO;
+}
+static void my_void_bool(id self, SEL _cmd, BOOL v) {
+    IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+}
+static void my_void_ull(id self, SEL _cmd, unsigned long long v) {
+    IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+}
+static unsigned long long my_ull_no(id self, SEL _cmd) {
+    IMLog(@"suppressed %@ %@ -> 0", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return 0;
+}
 static id my_nil_noarg(id self, SEL _cmd) {
     IMLog(@"suppressed %@ %@ -> nil", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
     return nil;
@@ -185,6 +203,14 @@ static id my_heimdall_sharedInstance(id self, SEL _cmd) {
     static id inst = nil;
     if (inst == nil) {
         Class c = objc_getClass("NEHeimdall");
+        if (c != Nil) inst = class_createInstance(c, 0);
+    }
+    return inst;
+}
+static id my_safeguard_sharedInstance(id self, SEL _cmd) {
+    static id inst = nil;
+    if (inst == nil) {
+        Class c = objc_getClass("NESafeguard");
         if (c != Nil) inst = class_createInstance(c, 0);
     }
     return inst;
@@ -243,6 +269,26 @@ static void IMDisableRiskControl(void) {
         if (IMSwizzleClass(heimdall, @selector(sharedInstance), (IMP)my_heimdall_sharedInstance, NULL)) {
             IMLog(@"hooked NEHeimdall +sharedInstance -> dummy instance");
         }
+        // Its getters/setters are obfuscated with the same anti-debug traps;
+        // replace them with trivial safe implementations on the dummy.
+        IMSwizzleInstance(heimdall, @selector(isAllProtect), (IMP)my_bool_no, NULL);
+        IMSwizzleInstance(heimdall, @selector(setAllProtect:), (IMP)my_void_bool, NULL);
+        IMSwizzleInstance(heimdall, @selector(disableOptions), (IMP)my_ull_no, NULL);
+        IMSwizzleInstance(heimdall, @selector(setDisableOptions:), (IMP)my_void_ull, NULL);
+        IMSwizzleInstance(heimdall, @selector(delegate), (IMP)my_nil_noarg, NULL);
+        IMSwizzleInstance(heimdall, @selector(setDelegate:), (IMP)my_void_obj, NULL);
+    }
+
+    // NESafeguard is the companion method-hook guard; make its checks safe.
+    Class safeguard = objc_getClass("NESafeguard");
+    if (safeguard != Nil) {
+        IMSwizzleClass(safeguard, @selector(sharedInstance), (IMP)my_safeguard_sharedInstance, NULL);
+        IMSwizzleInstance(safeguard, @selector(isAllProtect), (IMP)my_bool_no, NULL);
+        IMSwizzleInstance(safeguard, @selector(setAllProtect:), (IMP)my_void_bool, NULL);
+        IMSwizzleInstance(safeguard, @selector(needGuard:), (IMP)my_bool_no_obj, NULL);
+        IMSwizzleInstance(safeguard, @selector(methodHasOverwrited:cls:), (IMP)my_bool_no_obj2, NULL);
+        IMSwizzleInstance(safeguard, @selector(addToWhiteList:), (IMP)my_void_obj, NULL);
+        IMLog(@"hooked NESafeguard sharedInstance + guard checks");
     }
 
     // Skip the app's risk-control setup entirely (RiskStub is Bangcle Everisk).
@@ -333,7 +379,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v11 (Umeng + Bugly + BaiduSafe + risk + Heimdall dummy singleton); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v12 (Umeng + Bugly + BaiduSafe + risk + Heimdall/Safeguard safe stubs); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
