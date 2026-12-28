@@ -130,6 +130,79 @@ static void my_forceUpdateShow(id self, SEL _cmd) {
     IMLog(@"MTForceUpdateAlertView -show suppressed");
 }
 
+static BOOL IMSwizzleClass(Class cls, SEL sel, IMP replacement, IMP *originalOut) {
+    if (cls == Nil) return NO;
+    Method m = class_getClassMethod(cls, sel);
+    if (m == NULL) return NO;
+    IMP old = method_getImplementation(m);
+    if (old == replacement) return YES;
+    if (originalOut) *originalOut = old;
+    method_setImplementation(m, replacement);
+    return YES;
+}
+
+#pragma mark - Bangcle Everisk / risk-control neutralization
+
+static void my_void_noop(id self, SEL _cmd) {
+    IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+}
+static void my_void_obj(id self, SEL _cmd, id a) {
+    IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+}
+static void my_void_obj2(id self, SEL _cmd, id a, id b) {
+    IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+}
+static long long my_ll_obj(id self, SEL _cmd, id a) {
+    IMLog(@"suppressed %@ %@ -> 0", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return 0;
+}
+static long long my_ll_obj2(id self, SEL _cmd, id a, id b) {
+    IMLog(@"suppressed %@ %@ -> 0", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return 0;
+}
+static BOOL my_bool_no(id self, SEL _cmd) {
+    IMLog(@"suppressed %@ %@ -> NO", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return NO;
+}
+
+static void IMDisableRiskControl(void) {
+    // Skip the app's risk-control setup entirely (RiskStub is Bangcle Everisk).
+    Class rm = objc_getClass("YXLifecycleRiskManage");
+    if (rm != Nil) {
+        if (IMSwizzleInstance(rm, @selector(riskManageSetup), (IMP)my_void_noop, NULL)) {
+            IMLog(@"hooked YXLifecycleRiskManage -riskManageSetup");
+        }
+    }
+
+    Class rs = objc_getClass("RiskStub");
+    if (rs != Nil) {
+        IMSwizzleClass(rs, @selector(initBangcleEverisk:), (IMP)my_void_obj, NULL);
+        IMSwizzleClass(rs, @selector(initBangcleEveriskWithKey:), (IMP)my_ll_obj, NULL);
+        IMSwizzleClass(rs, @selector(initBangcleEveriskWithKey:withDataCallback:), (IMP)my_ll_obj2, NULL);
+        IMSwizzleClass(rs, @selector(registerServiceWithDataBlock:), (IMP)my_void_obj, NULL);
+        IMSwizzleClass(rs, @selector(setGroupIdentifiersWithAppGroup:keychainGroup:), (IMP)my_void_obj2, NULL);
+        IMSwizzleClass(rs, @selector(registerAlertActionHandler:), (IMP)my_void_obj, NULL);
+        IMSwizzleClass(rs, @selector(addUrl:withBusinessUrl:), (IMP)my_void_obj2, NULL);
+        IMSwizzleClass(rs, @selector(setLoginInfo:), (IMP)my_void_obj, NULL);
+        IMSwizzleClass(rs, @selector(appEnterBackground), (IMP)my_void_noop, NULL);
+        IMSwizzleClass(rs, @selector(appEnterForeground), (IMP)my_void_noop, NULL);
+        IMSwizzleClass(rs, @selector(setScreenSharingCheckerEnabled:), (IMP)my_void_obj, NULL);
+        IMSwizzleClass(rs, @selector(setStandardForNormalDevice:), (IMP)my_void_obj, NULL);
+        IMSwizzleClass(rs, @selector(setAudioExclusiveMode), (IMP)my_void_noop, NULL);
+        IMSwizzleClass(rs, @selector(checkOnDemandAgain), (IMP)my_void_noop, NULL);
+        IMLog(@"hooked RiskStub class methods");
+    }
+
+    Class jb = objc_getClass("NTESVCJailbreakCheck");
+    if (jb != Nil) {
+        IMSwizzleClass(jb, @selector(isJailbroken), (IMP)my_bool_no, NULL);
+        IMSwizzleClass(jb, @selector(isTheDeviceJailbroken), (IMP)my_bool_no, NULL);
+        IMSwizzleClass(jb, @selector(isTheApplicationCracked), (IMP)my_bool_no, NULL);
+        IMSwizzleClass(jb, @selector(isTheApplicationTamperedWith), (IMP)my_bool_no, NULL);
+        IMLog(@"hooked NTESVCJailbreakCheck");
+    }
+}
+
 static void IMInstallHooks(void) {
     if (gInstalled) return;
     gInstalled = YES;
@@ -180,7 +253,8 @@ static void IMInstallHooks(void) {
         }
     }
 
-    IMLog(@"initialized v2 (no NSBundle hooks); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMDisableRiskControl();
+    IMLog(@"initialized v3 (no NSBundle hooks + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
