@@ -35,7 +35,7 @@
 #import <mach-o/dyld.h>
 #import <libkern/OSCacheControl.h>
 
-static NSString *const kVer = @"v8.3-dxdiag";
+static NSString *const kVer = @"v8.4-uihit";
 
 // ---------------- 日志 ----------------
 static NSLock *gLock;
@@ -1256,6 +1256,65 @@ static void dmSwizzleLoc(BOOL on) {
         }
     }
     gFakeLocOn = on;
+}
+
+// v8.4 uihit：通用原生控件触发。从匹配文字的视图向上爬：
+//   - 遇到 UIControl → sendActionsForControlEvents:TouchUpInside
+//   - 遇到带 UITapGestureRecognizer 的祖先（如 MVPItemDetailBuyView）→ 读 UIGestureRecognizerTarget 的 _target/_action(SEL ivar)，把手势 state 置 3 后直接调 target-action
+// 解决：预约页/详情页底栏是原生控件+手势（非 DinicX eventAttrs），gestap 读不到 SEL、uitap 只点 UIControl 本身不爬祖先
+static NSString *dmUIAct(NSString *needle) {
+    __block NSString *report = nil;
+    dmRunOnMain(^{
+        NSMutableString *r = [NSMutableString string];
+        @try {
+            UIView *tv = needle.length ? (dmFindInWindows(needle) ?: dmFindByText(needle)) : nil;
+            if (!tv) { report = @"未找到文本节点"; return; }
+            [r appendFormat:@"tv=%@ frame=%@ txt=%@\n", NSStringFromClass([tv class]), NSStringFromCGRect(tv.frame), clip(viewText(tv), 40)];
+            int depth = 0;
+            for (UIView *cur = tv; cur && depth < 16; cur = cur.superview, depth++) {
+                if ([cur isKindOfClass:[UIControl class]]) {
+                    [r appendFormat:@"[%d] UIControl %@ -> sendActionsForControlEvents:TouchUpInside\n", depth, NSStringFromClass([cur class])];
+                    [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    report = [r copy];
+                    return;
+                }
+                if (cur.gestureRecognizers.count) {
+                    [r appendFormat:@"[%d] %@ gestures=%lu\n", depth, NSStringFromClass([cur class]), (unsigned long)cur.gestureRecognizers.count];
+                    for (UIGestureRecognizer *g in cur.gestureRecognizers) {
+                        if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+                        NSArray *targets = nil;
+                        @try { targets = [g valueForKey:@"_targets"]; } @catch (id e) {}
+                        for (id t in targets) {
+                            id tgt = nil;
+                            @try { tgt = [t valueForKey:@"_target"]; } @catch (id e) {}
+                            SEL sel = NULL;
+                            Ivar aiv = class_getInstanceVariable([t class], "_action");
+                            if (aiv) sel = *(SEL *)((char *)(__bridge void *)t + ivar_getOffset(aiv));
+                            if (!sel) {
+                                NSString *an = nil;
+                                @try { an = [t valueForKey:@"_action"]; } @catch (id e) {}
+                                if ([an isKindOfClass:[NSString class]]) sel = NSSelectorFromString(an);
+                            }
+                            [r appendFormat:@"   gesture=%@ target=%@ sel=%s\n", NSStringFromClass([g class]),
+                             tgt ? NSStringFromClass([tgt class]) : @"nil", sel ? sel_getName(sel) : "(null)"];
+                            if (tgt && sel && [tgt respondsToSelector:sel]) {
+                                BOOL st = dmSetGestureState(g, 3);
+                                @try {
+                                    ((void (*)(id, SEL, id))objc_msgSend)(tgt, sel, g);
+                                    [r appendFormat:@"   ★ FIRED %s state3ok=%d\n", sel_getName(sel), (int)st];
+                                    report = [r copy];
+                                    return;
+                                } @catch (id e) { [r appendFormat:@"   EXC %@\n", e]; }
+                            }
+                        }
+                    }
+                }
+            }
+            [r appendString:@"没有可触发的 UIControl/手势\n"];
+        } @catch (id e) { [r appendFormat:@"EXC %@\n", e]; }
+        report = [r copy];
+    });
+    return report ?: @"(nil)";
 }
 
 // 程序化点击 DinamicX 节点：调 DXEventDispatcher onTap:
@@ -3347,6 +3406,8 @@ static void execCmd(NSDictionary *cmd) {
         writeOut(dmDXDiag(cmd[@"txt"] ?: @"立即提交"));
     } else if ([c isEqualToString:@"dxpost"]) {
         writeOut(dmDXPost(cmd[@"txt"] ?: @"立即提交"));
+    } else if ([c isEqualToString:@"uihit"]) {
+        writeOut(dmUIAct(cmd[@"txt"] ?: @""));
     } else if ([c isEqualToString:@"memfind"]) {
         NSString *hex = cmd[@"hex"] ?: @"a9bd5ff8a90157f6";
         NSMutableData *pat = [NSMutableData data];
