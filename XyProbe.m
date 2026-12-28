@@ -164,6 +164,14 @@ static BOOL my_bool_no(id self, SEL _cmd) {
     IMLog(@"suppressed %@ %@ -> NO", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
     return NO;
 }
+static id my_nil_noarg(id self, SEL _cmd) {
+    IMLog(@"suppressed %@ %@ -> nil", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return nil;
+}
+static id my_nil_obj(id self, SEL _cmd, id a) {
+    IMLog(@"suppressed %@ %@ -> nil", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    return nil;
+}
 
 static void IMDisableRiskControl(void) {
     // Skip Umeng analytics (its config/reachability init crashes on this re-signed iOS 14.6 app).
@@ -178,6 +186,23 @@ static void IMDisableRiskControl(void) {
         if (IMSwizzleClass(umConf, @selector(initWithAppkey:channel:), (IMP)my_void_obj2, NULL)) {
             IMLog(@"hooked UMConfigure +initWithAppkey:channel:");
         }
+    }
+
+    // Disable Baidu Safe SDK (HSSS/HSDKLib): on this re-signed iOS 14.6 app
+    // HSSSBusinessHelpTools +sharedInstance traps during SPA setup. The
+    // original app logged "Baidu Safe SDK initialize failed" and still ran,
+    // so fail it gracefully by returning nil.
+    Class baiduMgr = objc_getClass("MTBaiduSafeManager");
+    if (baiduMgr != Nil) {
+        IMSwizzleInstance(baiduMgr, @selector(initializeBaiduSafeSDK), (IMP)my_void_noop, NULL);
+        IMSwizzleInstance(baiduMgr, @selector(updateBaiduToken), (IMP)my_nil_noarg, NULL);
+        IMLog(@"hooked MTBaiduSafeManager");
+    }
+    Class hsdk = objc_getClass("HSDKLib");
+    if (hsdk != Nil) {
+        IMSwizzleInstance(hsdk, @selector(getZInfoWithEvent:), (IMP)my_nil_obj, NULL);
+        IMSwizzleInstance(hsdk, @selector(getZInfoWithBridgeEvent:), (IMP)my_nil_obj, NULL);
+        IMLog(@"hooked HSDKLib getZInfo");
     }
 
     // Skip the app's risk-control setup entirely (RiskStub is Bangcle Everisk).
@@ -268,7 +293,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v4 (Umeng + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v5 (Umeng + BaiduSafe + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
