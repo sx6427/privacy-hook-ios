@@ -5,6 +5,7 @@
 #import <stdio.h>
 #import <string.h>
 #import <time.h>
+#import <execinfo.h>
 
 static NSString *const kSpoofShortVersion = @"1.9.21";
 static NSString *const kSpoofBuildVersion = @"323";
@@ -191,8 +192,13 @@ static unsigned long long my_ull_no(id self, SEL _cmd) {
     else if (n == 3) v = 0xFFFFFFFFULL;
     else if (n <= 67) v = 1ULL << (n - 4);
     else v = ~0ULL;
-    if (n <= 8) {
-        IMLog(@"call#%llu %@ %@ -> 0x%llx ra=%p", n, NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd), v, __builtin_return_address(0));
+    if (n <= 8 || (n % 500) == 0) {
+        IMLog(@"call#%llu %@ %@ -> 0x%llx", n, NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd), v);
+        if (n <= 3) {
+            void *bt[12];
+            int bn = backtrace(bt, 12);
+            for (int i = 0; i < bn; i++) IMLog(@"  bt[%d]=%p", i, bt[i]);
+        }
     }
     return v;
 }
@@ -389,7 +395,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v14 (Heimdall disableOptions cycling); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v15 (Heimdall disableOptions cycling + backtrace); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
