@@ -183,12 +183,18 @@ static void my_void_ull(id self, SEL _cmd, unsigned long long v) {
     IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
 }
 static unsigned long long my_ull_no(id self, SEL _cmd) {
-    static int n = 0;
-    if (n < 4) {
-        n++;
-        IMLog(@"suppressed %@ %@ -> ~0ULL", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    static unsigned long long n = 0;
+    n++;
+    unsigned long long v;
+    if (n == 1) v = ~0ULL;
+    else if (n == 2) v = 0;
+    else if (n == 3) v = 0xFFFFFFFFULL;
+    else if (n <= 67) v = 1ULL << (n - 4);
+    else v = ~0ULL;
+    if (n <= 8) {
+        IMLog(@"call#%llu %@ %@ -> 0x%llx ra=%p", n, NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd), v, __builtin_return_address(0));
     }
-    return ~0ULL;
+    return v;
 }
 static id my_nil_noarg(id self, SEL _cmd) {
     IMLog(@"suppressed %@ %@ -> nil", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
@@ -383,7 +389,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v13 (Heimdall disableOptions=~0ULL); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v14 (Heimdall disableOptions cycling); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
