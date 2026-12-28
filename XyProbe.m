@@ -47,30 +47,6 @@ static BOOL IMSwizzleInstance(Class cls, SEL sel, IMP replacement, IMP *original
     return YES;
 }
 
-#pragma mark - NSBundle version spoof
-
-static NSDictionary *(*orig_infoDictionary)(id, SEL);
-static id (*orig_objectForInfo)(id, SEL, NSString *);
-
-static NSDictionary *my_infoDictionary(id self, SEL _cmd) {
-    NSDictionary *d = orig_infoDictionary(self, _cmd);
-    if (self == [NSBundle mainBundle] && [d isKindOfClass:[NSDictionary class]]) {
-        NSMutableDictionary *m = [d mutableCopy];
-        m[@"CFBundleShortVersionString"] = kSpoofShortVersion;
-        m[@"CFBundleVersion"] = kSpoofBuildVersion;
-        return m;
-    }
-    return d;
-}
-
-static id my_objectForInfo(id self, SEL _cmd, NSString *key) {
-    if (self == [NSBundle mainBundle]) {
-        if ([key isEqualToString:@"CFBundleShortVersionString"]) return kSpoofShortVersion;
-        if ([key isEqualToString:@"CFBundleVersion"]) return kSpoofBuildVersion;
-    }
-    return orig_objectForInfo(self, _cmd, key);
-}
-
 #pragma mark - NSMutableURLRequest header spoof
 
 static void (*orig_setValueForHeader)(id, SEL, NSString *, NSString *);
@@ -158,15 +134,7 @@ static void IMInstallHooks(void) {
     if (gInstalled) return;
     gInstalled = YES;
 
-    // 1) Bundle version: make native checks see 1.9.21 (323)
-    if (IMSwizzleInstance([NSBundle class], @selector(infoDictionary), (IMP)my_infoDictionary, (IMP *)&orig_infoDictionary)) {
-        IMLog(@"hooked NSBundle infoDictionary");
-    }
-    if (IMSwizzleInstance([NSBundle class], @selector(objectForInfoDictionaryKey:), (IMP)my_objectForInfo, (IMP *)&orig_objectForInfo)) {
-        IMLog(@"hooked NSBundle objectForInfoDictionaryKey:");
-    }
-
-    // 2) Request headers on mutable requests
+    // 1) Request headers on mutable requests
     BOOL hookedSetValue = NO;
     BOOL hookedSetAll = NO;
     NSArray<NSString *> *reqClasses = @[@"NSMutableURLRequest", @"__NSCFURLRequest", @"NSURLRequest"];
@@ -183,7 +151,7 @@ static void IMInstallHooks(void) {
         }
     }
 
-    // 3) NSURLSession entry points: inject header into every request copy
+    // 2) NSURLSession entry points: inject header into every request copy
     Class sessionCls = [NSURLSession class];
     if (IMSwizzleInstance(sessionCls, @selector(dataTaskWithRequest:completionHandler:), (IMP)my_dataTaskCompletion, (IMP *)&orig_dataTaskCompletion)) {
         IMLog(@"hooked NSURLSession dataTaskWithRequest:completionHandler:");
@@ -198,7 +166,7 @@ static void IMInstallHooks(void) {
         IMLog(@"hooked NSURLSession uploadTaskWithRequest:fromData:");
     }
 
-    // 4) App's own hard update checker / alert, if present at runtime
+    // 3) App's own hard update checker / alert, if present at runtime
     Class yx = objc_getClass("YXVersionCheck");
     if (yx != Nil) {
         if (IMSwizzleInstance(yx, @selector(check:), (IMP)my_yxVersionCheck, NULL)) {
@@ -212,8 +180,7 @@ static void IMInstallHooks(void) {
         }
     }
 
-    NSDictionary *d = orig_infoDictionary ? orig_infoDictionary([NSBundle mainBundle], @selector(infoDictionary)) : nil;
-    IMLog(@"initialized; real short=%@ build=%@ -> spoof=%@/%@", d[@"CFBundleShortVersionString"], d[@"CFBundleVersion"], kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v2 (no NSBundle hooks); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
