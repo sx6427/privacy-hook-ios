@@ -183,8 +183,12 @@ static void my_void_ull(id self, SEL _cmd, unsigned long long v) {
     IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
 }
 static unsigned long long my_ull_no(id self, SEL _cmd) {
-    IMLog(@"suppressed %@ %@ -> 0", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
-    return 0;
+    static int n = 0;
+    if (n < 4) {
+        n++;
+        IMLog(@"suppressed %@ %@ -> ~0ULL", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
+    }
+    return ~0ULL;
 }
 static id my_nil_noarg(id self, SEL _cmd) {
     IMLog(@"suppressed %@ %@ -> nil", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
@@ -379,7 +383,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v12 (Umeng + Bugly + BaiduSafe + risk + Heimdall/Safeguard safe stubs); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v13 (Heimdall disableOptions=~0ULL); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
