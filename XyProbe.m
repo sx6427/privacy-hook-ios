@@ -172,6 +172,9 @@ static id my_nil_obj(id self, SEL _cmd, id a) {
     IMLog(@"suppressed %@ %@ -> nil", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
     return nil;
 }
+static id my_nil_obj2(id self, SEL _cmd, id a, id b) {
+    return nil;
+}
 
 static void IMDisableRiskControl(void) {
     // Skip Umeng analytics (its config/reachability init crashes on this re-signed iOS 14.6 app).
@@ -218,18 +221,20 @@ static void IMDisableRiskControl(void) {
         IMLog(@"hooked HSDKLib getZInfo");
     }
 
-    // Disable NetEase safeguard / Heimdall method-hook self-protection;
-    // it traps during SPA setup when it sees method swizzling/injection.
-    Class safeguard = objc_getClass("NESafeguard");
-    if (safeguard != Nil) {
-        if (IMSwizzleClass(safeguard, @selector(sharedInstance), (IMP)my_nil_noarg, NULL)) {
-            IMLog(@"hooked NESafeguard +sharedInstance -> nil");
+    // Disable the obfuscated NetEase safeguard worker that calls
+    // +[NEHeimdall sharedInstance] (it traps during SPA setup). Hooking
+    // sharedInstance itself to nil makes callers spin, so stop the worker
+    // entry point and its helper instead.
+    Class massComm = objc_getClass("MassComnunicetion");
+    if (massComm != Nil) {
+        if (IMSwizzleInstance(massComm, @selector(balanceBeam), (IMP)my_void_noop, NULL)) {
+            IMLog(@"hooked MassComnunicetion -balanceBeam");
         }
     }
-    Class heimdall = objc_getClass("NEHeimdall");
-    if (heimdall != Nil) {
-        if (IMSwizzleClass(heimdall, @selector(sharedInstance), (IMP)my_nil_noarg, NULL)) {
-            IMLog(@"hooked NEHeimdall +sharedInstance -> nil");
+    Class stuff = objc_getClass("MStuffSergeant");
+    if (stuff != Nil) {
+        if (IMSwizzleClass(stuff, @selector(airqvalityindex:ign:), (IMP)my_nil_obj2, NULL)) {
+            IMLog(@"hooked MStuffSergeant +airqvalityindex:ign: -> nil");
         }
     }
 
@@ -321,7 +326,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v7 (Umeng + Bugly + BaiduSafe + risk control + NetEase safeguard disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v8 (Umeng + Bugly + BaiduSafe + risk + NetEase worker disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
