@@ -146,6 +146,10 @@ static BOOL IMSwizzleClass(Class cls, SEL sel, IMP replacement, IMP *originalOut
 static void my_void_noop(id self, SEL _cmd) {
     IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
 }
+static void my_void_silent(id self, SEL _cmd) {
+    // Intentionally no logging: this worker runs very early, and Foundation
+    // calls from inside it can deadlock before the main run loop starts.
+}
 static void my_void_obj(id self, SEL _cmd, id a) {
     IMLog(@"suppressed %@ %@", NSStringFromClass(object_getClass(self)), NSStringFromSelector(_cmd));
 }
@@ -227,8 +231,8 @@ static void IMDisableRiskControl(void) {
     // because its caller retries in a tight loop while it is nil.
     Class massComm = objc_getClass("MassComnunicetion");
     if (massComm != Nil) {
-        if (IMSwizzleInstance(massComm, @selector(balanceBeam), (IMP)my_void_noop, NULL)) {
-            IMLog(@"hooked MassComnunicetion -balanceBeam");
+        if (IMSwizzleInstance(massComm, @selector(balanceBeam), (IMP)my_void_silent, NULL)) {
+            IMLog(@"hooked MassComnunicetion -balanceBeam (silent)");
         }
     }
 
@@ -320,7 +324,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v9 (Umeng + Bugly + BaiduSafe + risk + NetEase balanceBeam disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v10 (Umeng + Bugly + BaiduSafe + risk + NetEase balanceBeam silent); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
