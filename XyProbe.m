@@ -218,6 +218,21 @@ static void IMDisableRiskControl(void) {
         IMLog(@"hooked HSDKLib getZInfo");
     }
 
+    // Disable NetEase safeguard / Heimdall method-hook self-protection;
+    // it traps during SPA setup when it sees method swizzling/injection.
+    Class safeguard = objc_getClass("NESafeguard");
+    if (safeguard != Nil) {
+        if (IMSwizzleClass(safeguard, @selector(sharedInstance), (IMP)my_nil_noarg, NULL)) {
+            IMLog(@"hooked NESafeguard +sharedInstance -> nil");
+        }
+    }
+    Class heimdall = objc_getClass("NEHeimdall");
+    if (heimdall != Nil) {
+        if (IMSwizzleClass(heimdall, @selector(sharedInstance), (IMP)my_nil_noarg, NULL)) {
+            IMLog(@"hooked NEHeimdall +sharedInstance -> nil");
+        }
+    }
+
     // Skip the app's risk-control setup entirely (RiskStub is Bangcle Everisk).
     Class rm = objc_getClass("YXLifecycleRiskManage");
     if (rm != Nil) {
@@ -306,7 +321,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v6 (Umeng + Bugly + BaiduSafe + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v7 (Umeng + Bugly + BaiduSafe + risk control + NetEase safeguard disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
