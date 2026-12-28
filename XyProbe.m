@@ -166,6 +166,20 @@ static BOOL my_bool_no(id self, SEL _cmd) {
 }
 
 static void IMDisableRiskControl(void) {
+    // Skip Umeng analytics (its config/reachability init crashes on this re-signed iOS 14.6 app).
+    Class umLife = objc_getClass("YXLifecycleUmeng");
+    if (umLife != Nil) {
+        if (IMSwizzleClass(umLife, @selector(umengSetup:), (IMP)my_void_obj, NULL)) {
+            IMLog(@"hooked YXLifecycleUmeng +umengSetup:");
+        }
+    }
+    Class umConf = objc_getClass("UMConfigure");
+    if (umConf != Nil) {
+        if (IMSwizzleClass(umConf, @selector(initWithAppkey:channel:), (IMP)my_void_obj2, NULL)) {
+            IMLog(@"hooked UMConfigure +initWithAppkey:channel:");
+        }
+    }
+
     // Skip the app's risk-control setup entirely (RiskStub is Bangcle Everisk).
     Class rm = objc_getClass("YXLifecycleRiskManage");
     if (rm != Nil) {
@@ -254,7 +268,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v3 (no NSBundle hooks + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v4 (Umeng + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
