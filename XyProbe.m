@@ -188,6 +188,19 @@ static void IMDisableRiskControl(void) {
         }
     }
 
+    // Skip Bugly crash reporting; its SDK also crashes during startup on this re-signed app.
+    Class buglyLife = objc_getClass("YXLifecycleBugly");
+    if (buglyLife != Nil) {
+        if (IMSwizzleInstance(buglyLife, @selector(buglySetup), (IMP)my_void_noop, NULL)) {
+            IMLog(@"hooked YXLifecycleBugly -buglySetup");
+        }
+    }
+    Class buglyCls = objc_getClass("Bugly");
+    if (buglyCls != Nil) {
+        IMSwizzleClass(buglyCls, @selector(startWithAppId:config:), (IMP)my_void_obj2, NULL);
+        IMLog(@"hooked Bugly +startWithAppId:config:");
+    }
+
     // Disable Baidu Safe SDK (HSSS/HSDKLib): on this re-signed iOS 14.6 app
     // HSSSBusinessHelpTools +sharedInstance traps during SPA setup. The
     // original app logged "Baidu Safe SDK initialize failed" and still ran,
@@ -293,7 +306,7 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v5 (Umeng + BaiduSafe + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMLog(@"initialized v6 (Umeng + Bugly + BaiduSafe + risk control disabled); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
