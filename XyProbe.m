@@ -537,8 +537,20 @@ static void IMInstallHooks(void) {
 
 __attribute__((constructor)) static void IMTweakInit(void) {
     @autoreleasepool {
-        IMLog(@"dylib loaded");
+        IMLog(@"dylib loaded (v18 late-hook mode)");
         atexit(my_atexit_handler);
-        IMInstallHooks();
+        // Diagnostic: install nothing during dyld/ObjC initialization. Wait
+        // until the app has had time to initialize its own anti-tamper stack.
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            @autoreleasepool {
+                for (int i = 1; i <= 8; i++) {
+                    [NSThread sleepForTimeInterval:1.0];
+                    IMLog(@"heartbeat %d", i);
+                }
+                IMLog(@"late installing hooks");
+                IMInstallHooks();
+                IMLog(@"late hooks installed");
+            }
+        });
     }
 }
