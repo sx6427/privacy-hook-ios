@@ -273,6 +273,68 @@ static void my_atexit_handler(void) {
     for (int i = 0; i < n; i++) IMLog(@"  exit-bt[%d]=%p", i, bt[i]);
 }
 
+typedef struct {
+    Class cls;
+    IMP orig;
+} YXTraceEntry;
+static YXTraceEntry gYXEntries[160];
+static int gYXEntryCount = 0;
+
+static BOOL my_trace_lifecycle_didFinish(id self, SEL _cmd, id app, id options) {
+    Class sc = object_getClass(self);
+    IMP orig = NULL;
+    Class best = Nil;
+    for (int i = 0; i < gYXEntryCount; i++) {
+        if (gYXEntries[i].cls == sc) {
+            orig = gYXEntries[i].orig;
+            best = sc;
+            break;
+        }
+    }
+    if (orig == NULL) {
+        for (int i = 0; i < gYXEntryCount; i++) {
+            Class c = gYXEntries[i].cls;
+            if ([self isKindOfClass:c] && (best == Nil || [c isSubclassOfClass:best])) {
+                best = c;
+                orig = gYXEntries[i].orig;
+            }
+        }
+    }
+    if (orig == NULL) return NO;
+    NSString *cn = NSStringFromClass(sc);
+    IMLog(@"enter %@ -application:didFinishLaunchingWithOptions:", cn);
+    BOOL ret = ((BOOL (*)(id, SEL, id, id))orig)(self, _cmd, app, options);
+    IMLog(@"exit %@ -application:didFinishLaunchingWithOptions: -> %d", cn, ret);
+    return ret;
+}
+
+static void IMInstallLifecycleTracing(void) {
+    SEL sel = @selector(application:didFinishLaunchingWithOptions:);
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *buf = (Class *)malloc(sizeof(Class) * count);
+    if (!buf) return;
+    count = objc_getClassList(buf, count);
+    for (int i = 0; i < count && gYXEntryCount < 150; i++) {
+        Class c = buf[i];
+        const char *nm = class_getName(c);
+        if (nm == NULL || strncmp(nm, "YXLifecycle", 11) != 0) continue;
+        Method m = class_getInstanceMethod(c, sel);
+        if (m == NULL) continue;
+        Class sup = class_getSuperclass(c);
+        Method sm = (sup != Nil) ? class_getInstanceMethod(sup, sel) : NULL;
+        if (m == sm) continue;
+        IMP old = method_getImplementation(m);
+        if (old == (IMP)my_trace_lifecycle_didFinish) continue;
+        gYXEntries[gYXEntryCount].cls = c;
+        gYXEntries[gYXEntryCount].orig = old;
+        gYXEntryCount++;
+        method_setImplementation(m, (IMP)my_trace_lifecycle_didFinish);
+    }
+    free(buf);
+    IMLog(@"wrapped %d YXLifecycle didFinish methods", gYXEntryCount);
+}
+
 static void IMDisableRiskControl(void) {
     // Skip Umeng analytics (its config/reachability init crashes on this re-signed iOS 14.6 app).
     Class umLife = objc_getClass("YXLifecycleUmeng");
@@ -469,7 +531,8 @@ static void IMInstallHooks(void) {
     }
 
     IMDisableRiskControl();
-    IMLog(@"initialized v16 (startup tracing + atexit); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
+    IMInstallLifecycleTracing();
+    IMLog(@"initialized v17 (all lifecycle modules traced); spoof=%@/%@", kSpoofShortVersion, kSpoofBuildVersion);
 }
 
 __attribute__((constructor)) static void IMTweakInit(void) {
